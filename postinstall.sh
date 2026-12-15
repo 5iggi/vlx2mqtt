@@ -60,10 +60,12 @@ if [ -n "$RESTORE_NEEDED" ]; then
     "/tmp/${PTEMPDIR}_upgrade/config/$PDIR/vlx2mqtt.cfg" \
     "$PLOGS/.config-backup/vlx2mqtt.cfg"; do
     if [ -f "$cand" ]; then
-      if cp "$cand" "$CFGFILE"; then
+      if cp "$cand" "$CFGFILE.tmp.$$" && mv -f "$CFGFILE.tmp.$$" "$CFGFILE"; then
         chmod 600 "$CFGFILE" 2>/dev/null || true
         echo "<OK> Restored config from backup: $cand"
         break
+      else
+        rm -f "$CFGFILE.tmp.$$"
       fi
     fi
   done
@@ -83,7 +85,7 @@ if [ ! -f "$CFGFILE" ]; then
     }
     echo "<OK> Created default config from bundled vlx2mqtt_example.cfg"
   else
-    cat > "$CFGFILE" <<'EOF'
+    cat > "$CFGFILE.tmp.$$" <<'EOF'
 [vlx2mqtt]
 
 # KLF200
@@ -135,8 +137,14 @@ preventive_recovery_hours = 0
 EOF
     if [ $? -ne 0 ]; then
       echo "<ERROR> Could not create default config $CFGFILE"
+      rm -f "$CFGFILE.tmp.$$"
       exit 2
     fi
+    mv -f "$CFGFILE.tmp.$$" "$CFGFILE" || {
+      echo "<ERROR> Could not install default config $CFGFILE"
+      rm -f "$CFGFILE.tmp.$$"
+      exit 2
+    }
     echo "<OK> Created inline default config"
   fi
   chmod 600 "$CFGFILE" 2>/dev/null || true
@@ -154,7 +162,7 @@ for helper in "$PBIN/register_daemon_log.sh" "$PBIN/vlx2mqtt_daemon.pl"; do
   fi
 done
 if [ -f "$PBIN/register_daemon_log.sh" ]; then
-  "$PBIN/register_daemon_log.sh" >/dev/null 2>&1 || true
+  "$PBIN/register_daemon_log.sh" >/dev/null 2>&1 || echo "<WARNING> Daemon log registration failed (see register_daemon_log.sh output)"
 fi
 
 # Python-Skript ausführbar setzen

@@ -63,7 +63,8 @@ ensure_ini_key() {
     local file="$1"
     local key="$2"
     local value="$3"
-    local tmpfile="${file}.tmp.$$"
+    local tmpfile
+    tmpfile=$(mktemp "${file}.tmpXXXXXX" 2>/dev/null || echo "${file}.tmp.$$")
 
     awk -v key="$key" -v value="$value" '
         /^[[:space:]]*\[/ {
@@ -78,13 +79,14 @@ ensure_ini_key() {
 
     if grep -Eq "^[[:space:]]*${key}[[:space:]]*=" "$tmpfile" 2>/dev/null && \
        awk -v key="$key" '/^[[:space:]]*\[vlx2mqtt\][[:space:]]*$/ {insec=1; next} /^[[:space:]]*\[/ {insec=0} insec && $0 ~ ("^[[:space:]]*" key "[[:space:]]*=") {f=1} END {exit !f}' "$tmpfile"; then
-        cat "$tmpfile" > "$file" || { rm -f "$tmpfile"; return 1; }
-        rm -f "$tmpfile"
+        # Atomic replace (never truncate the live config in place).
+        chmod --reference="$file" "$tmpfile" 2>/dev/null || chmod 600 "$tmpfile" 2>/dev/null || true
+        mv -f "$tmpfile" "$file" || { rm -f "$tmpfile"; return 1; }
         echo "<INFO> Added missing config key: ${key} = ${value}"
         return 0
     fi
     rm -f "$tmpfile"
-    return 0
+    return 1
 }
 
 echo "<INFO> Command is: $COMMAND"

@@ -43,10 +43,10 @@ The web interface provides two different log entry points:
 
 ```text
 Show log       -> direct daemon / KLF log vlx2mqtt.log
-LoxBerry logs  -> LoxBerry log list via loglist_html()
+Plugin logs    -> plugin log overview (daemon files incl. backups)
 ```
 
-`Show log` opens the LoxBerry Log Viewer without `only=once` so auto-scroll can remain active. `LoxBerry logs` uses the LoxBerry-generated log list. This list is not rebuilt by VLX2MQTT as a custom file list.
+`Show log` opens the LoxBerry Log Viewer without `only=once` so auto-scroll can remain active. `Plugin logs` shows this plugin's log overview: the daemon log files (incl. rotated backups `vlx2mqtt.log.1`, …, linked into the Log Viewer). It deliberately does not show other packages' logs or Log Manager session entries, whose links all pointed to the same rotating daemon log file (their time ranges are no longer in the file after rotation).
 
 If `vlx2mqtt.log` does not appear in the LoxBerry log list, the registration can be run manually:
 

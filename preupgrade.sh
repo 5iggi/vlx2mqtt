@@ -46,8 +46,11 @@ chmod 700 "$LOGBACKUPROOT" "${LOGBACKUPROOT}/config" 2>/dev/null || true
 
 TMPBACKUP_OK=""
 if [ ! -L "$TMPBACKUPROOT" ] && { [ ! -e "$TMPBACKUPROOT" ] || [ -d "$TMPBACKUPROOT" ]; }; then
-    if mkdir -p "${TMPBACKUPROOT}/config" 2>/dev/null; then
-        chmod 700 "$TMPBACKUPROOT" "${TMPBACKUPROOT}/config" 2>/dev/null || true
+    # Only trust the fallback dir if we own it and can lock it to 0700 -
+    # a pre-planted foreign-owned dir in shared /tmp must not receive credentials.
+    if mkdir -p "${TMPBACKUPROOT}/config" 2>/dev/null \
+        && chmod 700 "$TMPBACKUPROOT" "${TMPBACKUPROOT}/config" 2>/dev/null \
+        && [ -O "$TMPBACKUPROOT" ] && [ -O "${TMPBACKUPROOT}/config" ]; then
         TMPBACKUP_OK=1
     fi
 fi

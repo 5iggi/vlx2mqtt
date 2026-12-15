@@ -8,6 +8,13 @@ PDIR=${3:-vlx2mqtt}
 PVERSION=${4:-}
 PTEMPPATH=${6:-}
 
+case "$PDIR" in
+  ""|*/*|*..*)
+    echo "<ERROR> Invalid plugin folder (PDIR): '$PDIR'"
+    exit 2
+    ;;
+esac
+
 PBIN=${LBPBIN:-/opt/loxberry/bin/plugins}/$PDIR
 PCONFIG=${LBPCONFIG:-/opt/loxberry/config/plugins}/$PDIR
 PDATA=${LBPDATA:-/opt/loxberry/data/plugins}/$PDIR
@@ -46,18 +53,22 @@ chown -R loxberry:loxberry "$PDATA" || {
 }
 
 echo " Ensuring plugin log file exists"
-mkdir -p "$PLOGS" || true
-touch "$PLOGS/vlx2mqtt.log" 2>/dev/null || echo " Could not create $PLOGS/vlx2mqtt.log"
-chown -R loxberry:loxberry "$PLOGS" 2>/dev/null || true
-chmod 640 "$PLOGS/vlx2mqtt.log" 2>/dev/null || true
+if [ -L "$PLOGS" ] || [ -L "$PLOGS/vlx2mqtt.log" ]; then
+  echo "<WARNING> Refusing to follow symlinked plugin log path: $PLOGS"
+else
+  mkdir -p "$PLOGS" || true
+  touch "$PLOGS/vlx2mqtt.log" 2>/dev/null || echo " Could not create $PLOGS/vlx2mqtt.log"
+  chown -R loxberry:loxberry "$PLOGS" 2>/dev/null || true
+  chmod 640 "$PLOGS/vlx2mqtt.log" 2>/dev/null || true
+fi
 
 
 
 # Register the fixed daemon log once during install/upgrade.
-# The frontend uses LoxBerry loglist_html(); it should not scan log files itself.
+# The frontend lists the daemon log files (incl. rotated backups) from this folder.
 if [ -f "$PBIN/register_daemon_log.sh" ]; then
   chmod 755 "$PBIN/register_daemon_log.sh" 2>/dev/null || true
-  "$PBIN/register_daemon_log.sh" >/dev/null 2>&1 || true
+  "$PBIN/register_daemon_log.sh" >/dev/null 2>&1 || echo "<WARNING> Daemon log registration failed (see register_daemon_log.sh output)"
 fi
 if [ -f "$PBIN/vlx2mqtt_daemon.pl" ]; then
   chmod 755 "$PBIN/vlx2mqtt_daemon.pl" 2>/dev/null || true

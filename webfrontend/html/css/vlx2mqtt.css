@@ -978,8 +978,8 @@ VLX2MQTT v1.0.4.c final button color overrides
 
 
 /* ========================================================================
-VLX2MQTT v1.0.4.c log page wrapper only
-- LoxBerry-generated loglist_html() output is left untouched.
+Plugin log page wrapper only
+- Own daemon-file list (plugin_log_files_html) with LoxBerry Log Viewer links.
 - No forced icon injection and no forced Open/Oeffnen translation.
 ======================================================================== */
 .vlx-page .vlx-log-nav {

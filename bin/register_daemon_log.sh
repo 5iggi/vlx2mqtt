@@ -35,7 +35,7 @@ STDERR=1
 LOGLEVEL=7
 
 LOGSTART "VLX2MQTT daemon log registered."
-LOGINF "This fixed daemon logfile is registered for LoxBerry loglist_html()."
+LOGINF "This fixed daemon logfile is registered for the LoxBerry Log Manager."
 LOGOK "Daemon log file: $FILENAME"
 LOGEND "VLX2MQTT daemon log registration finished."
 

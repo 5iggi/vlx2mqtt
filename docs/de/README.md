@@ -195,7 +195,7 @@ Die LoxBerry-Weboberfläche bietet:
 - Regen-Polling-Einstellungen inkl. `rain_read_timeout` und Recovery-Skip
 - Recovery-Einstellungen
 - Event-Monitor-Diagnose
-- Servicefunktionen: Restart, Stop, Log anzeigen, LoxBerry-Logs
+- Servicefunktionen: Restart, Stop, Log anzeigen, Plugin-Logs
 - Loxone Config Export
 
 
@@ -206,9 +206,9 @@ Das Speichern in der Weboberfläche startet den Dienst danach automatisch neu, w
 Die Weboberfläche unterscheidet zwei Logzugänge:
 
 - **Log anzeigen** öffnet das direkte Daemon-/KLF-Log `vlx2mqtt.log` im LoxBerry Log Viewer.
-- **LoxBerry-Logs** öffnet die von LoxBerry erzeugte Logliste über `showlog=sessions` und `loglist_html()`.
+- **Plugin-Logs** öffnet die Plugin-Logübersicht über `showlog=sessions`: die Daemon-Logdateien (inkl. rotierte Backups), jeweils in den Log Viewer verlinkt.
 
-Die LoxBerry-Logliste wird nicht als eigene Dateiliste nachgebaut. Die Ausgabe stammt aus der LoxBerry-Logverwaltung und bleibt deshalb für Collapsible-Bereiche, Log-Level-Auswahl, Sprache und Log-Viewer-Links systemkonform. Systemseitig erzeugte Schaltflächen oder Beschriftungen der LoxBerry-Logliste werden nicht durch VLX2MQTT übersetzt oder mit eigenen Icons überschrieben.
+Die Daemon-Logdateien werden direkt aus dem Plugin-Logordner aufgelistet (in einer LoxBerry-artigen aufklappbaren Tabelle) und in den LoxBerry Log Viewer verlinkt.
 
 ## index.cgi AJAX-/JSON-Endpunkte
 

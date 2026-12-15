@@ -9,6 +9,7 @@ import concurrent.futures
 import asyncio
 import inspect
 import json
+import math
 import logging
 import os
 import re
@@ -570,6 +571,13 @@ def get_node_state_key(node) -> str:
 
 
 def _topic_id_map() -> dict:
+    # Called from both the paho thread and the asyncio thread: serialize
+    # cache read/write so a matching sig can never pair with a stale map.
+    with _TOPIC_MAP_LOCK:
+        return _topic_id_map_unlocked()
+
+
+def _topic_id_map_unlocked() -> dict:
     """Map node-state-key -> topic identifier, resolving sanitized-name collisions.
 
     Nodes whose sanitized name is empty or collides with another node fall
@@ -645,7 +653,7 @@ def build_node_topic(node, suffix: str) -> str:
     return f"{CFG['root_topic']}/{get_node_topic_id(node)}/{suffix}"
 
 
-def node_matches_identifier(node, identifier: str, exact_only: bool = False) -> bool:
+def node_matches_identifier(node, identifier: str, exact_only: bool = False, allow_legacy_name: bool = True) -> bool:
     """
     Check whether a received identifier matches this node.
     """
@@ -660,7 +668,7 @@ def node_matches_identifier(node, identifier: str, exact_only: bool = False) -> 
         return node_id is not None and ident == str(node_id)
 
     name = getattr(node, "name", None)
-    if name and ident == sanitize_topic_part(name):
+    if allow_legacy_name and name and ident == sanitize_topic_part(name):
         return True
 
     node_id = getattr(node, "node_id", None)
@@ -677,8 +685,17 @@ def find_node_by_identifier(identifier: str):
         if node_matches_identifier(node, identifier, exact_only=True):
             return node
     # Pass 2: legacy identifiers (sanitized name / numeric node_id).
+    # The legacy NAME match is only allowed when the sanitized name is
+    # unique - for colliding names it would silently address the first
+    # matching device (wrong-device commands via old topics).
+    _san_counts = {}
+    for _n in nodes:
+        _s = sanitize_topic_part(getattr(_n, "name", "") or "")
+        if _s:
+            _san_counts[_s] = _san_counts.get(_s, 0) + 1
+    _legacy_name_ok = _san_counts.get(sanitize_topic_part(str(identifier).strip()), 0) <= 1
     for node in nodes:
-        if node_matches_identifier(node, identifier):
+        if node_matches_identifier(node, identifier, allow_legacy_name=_legacy_name_ok):
             return node
     return None
 
@@ -897,8 +914,9 @@ def _update_config_backup():
         # all other settings are still worth preserving.
         if not klf_pw or klf_pw == "KLF_WiFi_PASSWORT":
             return
-        if mqtt_pw == "MQTT_PASSWORT":
-            return
+        # NOTE: a placeholder MQTT password alone does not block the backup:
+        # the KLF credentials/settings are still worth preserving (e.g.
+        # anonymous local broker with the prefilled placeholder untouched).
         if not os.path.isfile(CFG_PATH):
             return
         # Canonical plugin log dir (where postinstall/postupgrade look),
@@ -1135,6 +1153,7 @@ RECONNECT_EVENT = None
 LAST_PUBLISH_INFO = None
 LAST_LOGGED_STATUS_DETAIL = None
 _TOPIC_ID_MAP_CACHE = {"sig": None, "map": {}}
+_TOPIC_MAP_LOCK = threading.Lock()
 
 # ============================================================
 # MQTT
@@ -1147,14 +1166,25 @@ def _one_line(value: Any, limit: int = 200) -> str:
 
 def _create_mqtt_client():
     client_id = f"vlx2mqtt_{os.getpid()}"
+    cbv = getattr(mqtt, "CallbackAPIVersion", None)
+    if cbv is None:
+        # paho-mqtt 1.x: legacy constructor, v1 callback signatures.
+        return mqtt.Client(client_id=client_id, clean_session=True)
     try:
+        _major = int(str(getattr(mqtt, "__version__", "2") or "2").split(".")[0])
+    except Exception:
+        _major = 2
+    if _major >= 3:
         return mqtt.Client(
             client_id=client_id,
-            callback_api_version=mqtt.CallbackAPIVersion.VERSION2,
-            clean_session=True,
+            callback_api_version=cbv.VERSION2,
+            clean_start=True,
         )
-    except Exception:
-        return mqtt.Client(client_id=client_id, clean_session=True)
+    return mqtt.Client(
+        client_id=client_id,
+        callback_api_version=cbv.VERSION2,
+        clean_session=True,
+    )
 
 
 mqttc = _create_mqtt_client()
@@ -1911,7 +1941,7 @@ def note_klf_runtime_failure(exc: Exception, context: str = "runtime"):
 
 
 def any_node_moving() -> bool:
-    for st in NODE_STATE.values():
+    for st in list(NODE_STATE.values()):
         if st.get("moving"):
             return True
     return False
@@ -2142,7 +2172,7 @@ def _mqtt_on_message_locked(client, userdata, msg):
                 return
 
             # Validate BEFORE any optimistic state change: only integers 0..100.
-            if abs(_pos_f - round(_pos_f)) > 1e-9 or _pos_f < 0 or _pos_f > 100:
+            if not math.isfinite(_pos_f) or abs(_pos_f - round(_pos_f)) > 1e-9 or _pos_f < 0 or _pos_f > 100:
                 logging.warning(
                     "Invalid numeric command '%s' for topic %s (expected integer 0..100) - ignored",
                     _one_line(payload),
@@ -3137,7 +3167,7 @@ def _latest_node_update_age() -> Optional[float]:
     latest = None
     now = time.time()
 
-    for st in NODE_STATE.values():
+    for st in list(NODE_STATE.values()):
         ts = st.get("last_update_ts")
         if not ts:
             continue
@@ -3375,8 +3405,14 @@ def _prune_removed_nodes():
             st = NODE_STATE.pop(stkey, {})
             topic_id = st.get("topic_id") or (str(st.get("node_id")) if st.get("node_id") is not None else None)
             if topic_id:
-                for suffix in ("position", "moving", "rain", "rain_code"):
+                for suffix in ("position", "moving", "rain", "rain_code", "rain_raw_limit"):
                     t = f"{CFG['root_topic']}/{topic_id}/{suffix}"
+                    mqtt_publish(t, "", qos=1, retain=True)
+                    LAST_PUBLISHED.pop(t, None)
+            _nid = st.get("node_id")
+            if _nid is not None:
+                for _suffix in ("name", "node_id"):
+                    t = f"{CFG['root_topic']}/{_nid}/{_suffix}"
                     mqtt_publish(t, "", qos=1, retain=True)
                     LAST_PUBLISHED.pop(t, None)
             _sname = sanitize_topic_part(st.get("node_name", "") or "")
@@ -3504,7 +3540,30 @@ async def main():
         # (reconnect requested via recovery/stale/failure paths).
         while not stop_event.is_set():
             reconnect_event.clear()
-            should_reconnect = await _run_klf_session(stop_event, reconnect_event)
+            try:
+                should_reconnect = await _run_klf_session(stop_event, reconnect_event)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                # Contain session failures: log, brief backoff, reconnect
+                # instead of exiting the whole daemon (systemd would
+                # otherwise restart it after RestartSec anyway).
+                logging.exception("KLF session failed with unexpected error - reconnecting")
+                KLF_STATE = "klf_disconnected"
+                # The session's own cleanup only covers the post-task segment;
+                # disconnect a possibly half-initialized instance here so the
+                # next connect attempt cannot leak it.
+                try:
+                    _failed_pyvlx = pyvlx
+                    pyvlx = None
+                    await cleanup_pyvlx_instance(_failed_pyvlx, "session exception")
+                except Exception:
+                    pass
+                should_reconnect = True
+                try:
+                    await asyncio.wait_for(stop_event.wait(), timeout=5.0)
+                except asyncio.TimeoutError:
+                    pass
             if stop_event.is_set() or not should_reconnect:
                 break
             logging.warning("KLF session ended - reconnecting")

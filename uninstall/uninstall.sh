@@ -103,6 +103,12 @@ case "$PTEMPDIR" in
     ;;
 esac
 
+if [ -d "/tmp/vlx2mqtt-upgrade" ] && [ ! -L "/tmp/vlx2mqtt-upgrade" ]; then
+  rm -rf "/tmp/vlx2mqtt-upgrade" && \
+    echo "<OK> Removed leftover upgrade backup /tmp/vlx2mqtt-upgrade" || \
+    { echo "<WARNING> Could not remove leftover upgrade backup"; FAIL=1; }
+fi
+
 if [ "$FAIL" -ne 0 ]; then
   echo "<WARNING> vlx2mqtt uninstall cleanup finished with warnings"
   exit 1

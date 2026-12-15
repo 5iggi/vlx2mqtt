@@ -8,6 +8,7 @@ use CGI;
 use HTML::Template;
 use Config::Simple;
 use JSON;
+use POSIX qw(strftime);
 use Time::Local qw(timegm);
 use FindBin qw($Bin);
 use File::Path qw(make_path);
@@ -111,6 +112,8 @@ my %DEFAULTS = (
     'vlx2mqtt.event_monitor_interval'      => '60',
     'vlx2mqtt.event_stale_warn_seconds'    => '900',
     'vlx2mqtt.klf_reconnect_stale_seconds' => '3600',
+    'vlx2mqtt.log_max_bytes'               => '5242880',
+    'vlx2mqtt.log_backup_count'            => '5',
 );
 
 sub template_path {
@@ -261,6 +264,8 @@ my @CFG_ORDER = (
     'vlx2mqtt.backoff_max',
     'vlx2mqtt.verbose',
     'vlx2mqtt.logfile',
+    'vlx2mqtt.log_max_bytes',
+    'vlx2mqtt.log_backup_count',
     'vlx2mqtt.topic_identifier',
 
     '# Rain / Event Monitor',
@@ -334,13 +339,6 @@ sub save_cfg_hash {
     close $fh or do { my $e = $!; unlink $tmpfile; die "Cannot close config $tmpfile: $e" };
     chmod 0600, $tmpfile;
     rename($tmpfile, $file) or do { my $e = $!; unlink $tmpfile; die "Cannot replace config $file: $e" };
-}
-
-sub ensure_config_file {
-    my ($file, $cfg) = @_;
-    return if -e $file;
-    eval { save_cfg_hash($file, $cfg); };
-    warn "Cannot create initial config $file: $@" if $@;
 }
 
 sub service_status {
@@ -521,11 +519,12 @@ sub read_nodes_from_mqtt {
     # the topics the daemon actually publishes.
     my %san_counts;
     for my $nid (keys %nodes) {
-        my $sn = $nodes{$nid}{name} // '';
+        my $sn = ensure_utf8($nodes{$nid}{name} // '');
         $sn =~ s/^\s+//;
         $sn =~ s/\s+$//;
         $sn =~ s/ /_/g;
-        $sn =~ s/[^A-Za-z0-9_\-]/_/g;
+        # Mirror daemon sanitize_topic_part (Unicode isalnum), not ASCII-only:
+        $sn =~ s/[^\p{L}\p{N}_\-]/_/g;
         $nodes{$nid}{san} = $sn;
         $san_counts{$sn}++ if $sn ne '';
     }
@@ -621,9 +620,37 @@ sub build_export_readme {
     my $host = export_host($cfg);
     my $tid = $cfg->{'vlx2mqtt.topic_identifier'} || 'name';
     my @nodes = read_nodes_from_mqtt($cfg);
-    my $node_txt = join("\n", map { "- $_->{name} (node_id=$_->{id}, topic_id=$_->{topic_id})" } @nodes);
-    $node_txt = "none detected - is the vlx2mqtt service running and connected to the MQTT broker?" if !@nodes;
-    return "VLX2MQTT Loxone Config Export\n==============================\n\nExport host: $host\nRoot topic:  $root\nIdentifier:  $tid\n\nIncluded files:\n- VIU_VLX2MQTT.xml: Virtual UDP Input template for values from the MQTT gateway.\n- VO_VLX2MQTT.xml: Virtual Output template for commands to the MQTT gateway.\n\nUse the *_code topics for status values in Loxone wherever possible.\n\nDetected nodes:\n$node_txt\n\nStatus code overview:\n- status_code: ok=1, error/stopped=0\n- status_detail_code/status_live_code: klf_connected=1, klf_connecting=2, klf_disconnected=3, klf_unreachable=4, klf_connection_refused=5, klf_auth_failed=6, klf_error=7, starting=8, unknown=99 (detail may also be service_running=1, service_starting=2, service_stopped/service_stopping/service_lost/service_error=0)\n- service_status_code: running=1, starting=2, stopped/stopping/lost/error=0, unknown=99\n- recovery/powercycle_required_code: 0=no power-cycle required, 1=power-cycle required\n- recovery/state_code: idle=0, requested=1, waiting=2\n- <node>/rain_code: 0=no rain, 1=rain\n\nImport VIU_VLX2MQTT.xml as Virtual UDP Inputs and VO_VLX2MQTT.xml as Virtual Outputs.\n";
+    my @lines;
+    push @lines, lang('UI.EXPORT_README_TITLE', 'VLX2MQTT Loxone Config Export');
+    push @lines, '==============================';
+    push @lines, '';
+    push @lines, sprintf(lang('UI.EXPORT_README_HOST', 'Export host: %s'), $host);
+    push @lines, sprintf(lang('UI.EXPORT_README_ROOT', 'Root topic:  %s'), $root);
+    push @lines, sprintf(lang('UI.EXPORT_README_IDENTIFIER', 'Identifier:  %s'), $tid);
+    push @lines, '';
+    push @lines, lang('UI.EXPORT_README_FILES', 'Included files:');
+    push @lines, lang('UI.EXPORT_README_FILE_VIU', '- VIU_VLX2MQTT.xml: Virtual UDP Input template for values from the MQTT gateway.');
+    push @lines, lang('UI.EXPORT_README_FILE_VO', '- VO_VLX2MQTT.xml: Virtual Output template for commands to the MQTT gateway.');
+    push @lines, '';
+    push @lines, lang('UI.EXPORT_README_CODE_HINT', 'Use the *_code topics for status values in Loxone wherever possible.');
+    push @lines, '';
+    push @lines, lang('UI.EXPORT_README_NODES', 'Detected nodes:');
+    if (@nodes) {
+        push @lines, map { sprintf(lang('UI.EXPORT_README_NODE', '- %s (node_id=%s, topic_id=%s)'), $_->{name}, $_->{id}, $_->{topic_id}) } @nodes;
+    } else {
+        push @lines, lang('UI.EXPORT_README_NO_NODES', 'none detected - is the vlx2mqtt service running and connected to the MQTT broker?');
+    }
+    push @lines, '';
+    push @lines, lang('UI.EXPORT_README_CODES_HEADER', 'Status code overview:');
+    push @lines, lang('UI.EXPORT_README_CODE_STATUS', '- status_code: ok=1, error/stopped=0');
+    push @lines, lang('UI.EXPORT_README_CODE_DETAIL', '- status_detail_code/status_live_code: klf_connected=1, klf_connecting=2, klf_disconnected=3, klf_unreachable=4, klf_connection_refused=5, klf_auth_failed=6, klf_error=7, starting=8, unknown=99 (detail may also be service_running=1, service_starting=2, service_stopped/service_stopping/service_lost/service_error=0)');
+    push @lines, lang('UI.EXPORT_README_CODE_SERVICE', '- service_status_code: running=1, starting=2, stopped/stopping/lost/error=0, unknown=99');
+    push @lines, lang('UI.EXPORT_README_CODE_POWER', '- recovery/powercycle_required_code: 0=no power-cycle required, 1=power-cycle required');
+    push @lines, lang('UI.EXPORT_README_CODE_STATE', '- recovery/state_code: idle=0, requested=1, waiting=2');
+    push @lines, lang('UI.EXPORT_README_CODE_RAIN', '- <node>/rain_code: 0=no rain, 1=rain');
+    push @lines, '';
+    push @lines, lang('UI.EXPORT_README_IMPORT', 'Import VIU_VLX2MQTT.xml as Virtual UDP Inputs and VO_VLX2MQTT.xml as Virtual Outputs.');
+    return join("\n", @lines) . "\n";
 }
 
 
@@ -869,32 +896,90 @@ sub vlx_decode_loxberry_html {
     return $html;
 }
 
-sub loxberry_loglist_html {
-    my $html = '';
-    eval { $html = LoxBerryWebloglist_html(); };
-    if (!$html) { eval { $html = loglist_html(); }; }
-    if (!$html) { eval { $html = LoxBerry::Web::loglist_html(); }; }
-    if (!$html) {
-        no strict 'refs';
-        if (defined &{"LoxBerryWebloglist_html"}) { eval { $html = &{"LoxBerryWebloglist_html"}(); }; }
+sub _vlx_log_size {
+    my ($bytes) = @_;
+    return '0 B' if !defined $bytes;
+    return sprintf('%d B', $bytes) if $bytes < 1024;
+    return sprintf('%.1f KB', $bytes / 1024) if $bytes < 1024 * 1024;
+    return sprintf('%.1f MB', $bytes / (1024 * 1024));
+}
+
+sub _vlx_url_escape {
+    my ($s) = @_;
+    my $esc = eval {
+        require URI::Escape;
+        URI::Escape::uri_escape($s);
+    };
+    return $esc if defined $esc && !$@;
+    $s =~ s/([^A-Za-z0-9._-])/sprintf('%%%02X', ord($1))/ge;
+    return $s;
+}
+
+sub plugin_log_files_html {
+    my ($cfg) = @_;
+    my $no_files = '<p class="vlx-muted">' . xml_escape(lang('UI.NO_LOG_FILES', 'No log files found.')) . '</p>';
+    my $logfile = ensure_daemon_log_file($cfg);
+    my ($logdir) = $logfile =~ m{^(.+)/[^/]+$};
+    return $no_files if !$logdir || !-d $logdir;
+
+    opendir(my $dh, $logdir) or return $no_files;
+    my @names = grep { -f "$logdir/$_" && !-l "$logdir/$_" && (/^vlx2mqtt\.log(?:\.\d+)?$/ || /\.log$/) } readdir($dh);
+    closedir($dh);
+    return $no_files if !@names;
+
+    my ($rel_dir) = logfile_relative_to_logroot($logdir);
+    my %rank;
+    $rank{'vlx2mqtt.log'} = 0;
+    for my $n (@names) {
+        $rank{$n} = (10 + $1) if $n =~ /^vlx2mqtt\.log\.(\d+)$/;
+        $rank{$n} = 100 if !exists $rank{$n};
     }
-    $html = '<div class="notice-info">Noch keine LoxBerry-Logs vorhanden.</div>' if !$html;
-    return vlx_decode_loxberry_html($html);
+    @names = sort { ($rank{$a} <=> $rank{$b}) || ((stat("$logdir/$b"))[9] || 0) <=> ((stat("$logdir/$a"))[9] || 0) } @names;
+
+    # Rendered like a LoxBerry Log Manager package section
+    # (lb-collapsible + lb-table with status/message/time/open/size columns).
+    my $html = '';
+    $html .= "<details class=\"lb-collapsible\" id=\"coll_package_vlx2mqtt\" open>\n";
+    $html .= "\t<summary class=\"lb-section-title\" id=\"package_vlx2mqtt\">VLX2MQTT <span style=\"font-size:80%;\">" . xml_escape(lang('UI.PLUGIN_LOG_TAG', '(Plugin Log)')) . "</span></summary>\n";
+    $html .= "\t<h4>" . xml_escape(lang('UI.DAEMON_LOG_FILES', 'Daemon log files')) . "</h4>\n";
+    $html .= "\t<div class=\"lb-table-scroll\">\n";
+    $html .= "\t<table class=\"lb-table\">\n";
+    for my $name (@names) {
+        my $path = "$logdir/$name";
+        my $size = _vlx_log_size(-s $path);
+        my $mtime = strftime("%d.%m.%Y %H:%M:%S", localtime((stat($path))[9] || time));
+        my $href = "/admin/system/tools/logfile.cgi?logfile=" . _vlx_url_escape("$rel_dir/$name") . "&header=html&format=template";
+        my $label = xml_escape($name);
+        $label .= ' (' . xml_escape(lang('UI.CURRENT_LOG', 'current')) . ')' if $name eq 'vlx2mqtt.log';
+        $html .= "\t\t<tr>\n";
+        $html .= "\t\t\t<td style='text-align:center; background-color:#FFFFFF; width:80px; text-shadow: none;'></td>\n";
+        $html .= "\t\t\t<td>$label</td>\n";
+        $html .= "\t\t\t<td>" . xml_escape($mtime) . "</td>\n";
+        $html .= "\t\t\t<td><a data-role='button' href='" . xml_escape($href) . "' target='_blank' rel='noopener' data-inline='true' data-mini='true' data-icon='action'>"
+            . xml_escape(lang('UI.OPEN_LOG', 'Open')) . "</a></td>\n";
+        $html .= "\t\t\t<td>" . xml_escape($size) . "</td>\n";
+        $html .= "\t\t</tr>\n";
+    }
+    $html .= "\t</table>\n\t</div>\n</details>\n";
+    return $html;
 }
 
 sub vlx_show_lx_logs_page {
+    my ($cfg) = @_;
     our $htmlhead;
-    my $plugintitle  = 'VLX2MQTT Logs';
+    my $title        = lang('UI.SHOW_LOXBERRY_LOGS', 'Plugin logs');
+    my $plugintitle  = 'VLX2MQTT ' . $title;
     my $helplink     = 'https://github.com/5iggi/vlx2mqtt/blob/main/docs/README.md';
     my $helptemplate = 'help.html';
     $htmlhead = '' if !defined $htmlhead;
     $htmlhead .= qq{<link rel="stylesheet" href="/plugins/vlx2mqtt/css/vlx2mqtt.css?v=$css_version">\n};
     LoxBerry::Web::lbheader($plugintitle, $helplink, $helptemplate);
     print qq{<div class="vlx-page">};
-    print qq{<div class="vlx-actions vlx-log-nav"><a class="vlx-button" href="index.cgi" data-role="none"><span class="pi pi-arrow-left"></span> Zur&uuml;ck</a></div>};
-    print qq{<div class="vlx-card vlx-log-card"><h2>LoxBerry-Logs</h2><div class="vlx-loglist">};
-    print loxberry_loglist_html();
-    print qq{</div></div></div>};
+    print qq{<div class="vlx-actions vlx-log-nav"><a class="vlx-button" href="index.cgi" data-role="none"><span class="pi pi-arrow-left" aria-hidden="true"></span> } . xml_escape(lang('UI.BACK', 'Back')) . qq{</a></div>};
+    print qq{<div class="vlx-card vlx-log-card"><h2>} . xml_escape($title) . qq{</h2>};
+    print qq{<p class="vlx-muted">} . xml_escape(lang('UI.PLUGIN_LOGS_NOTE', 'Only logs of this plugin: the daemon log files (incl. rotated backups).')) . qq{</p>};
+    print plugin_log_files_html($cfg);
+    print qq{</div></div>};
     LoxBerry::Web::lbfooter();
 }
 
@@ -909,10 +994,10 @@ if ($cgi->param('showlog')) {
         my $rel_logfile = logfile_relative_to_logroot($logfile);
         # No Admin-UI log just because the user opens a log file.
         # No only=once here, so the LoxBerry Log Viewer auto-scroll remains active.
-        print $cgi->redirect("/admin/system/tools/logfile.cgi?logfile=$rel_logfile&header=html&format=template");
+        print $cgi->redirect("/admin/system/tools/logfile.cgi?logfile=" . _vlx_url_escape($rel_logfile) . "&header=html&format=template");
         exit;
     }
-    vlx_show_lx_logs_page();
+    vlx_show_lx_logs_page($cfg);
     exit;
 }
 my $notice = '';
@@ -1091,7 +1176,7 @@ if ($cgi->param('save') && request_is_post() && csrf_ok() && !check_pin_if_suppl
     }
 } elsif ($cgi->param('save')) {
     $notice = $cfg_load_failed
-        ? 'Existing configuration could not be read - saving refused to avoid overwriting it. Please check vlx2mqtt.cfg.'
+        ? lang('CFG.CONFIG_UNREADABLE', 'Existing configuration could not be read - saving refused to avoid overwriting it. Please check vlx2mqtt.cfg.')
         : lang('CFG.CSRF_FAILED', 'Save rejected: invalid or missing security check (CSRF/PIN). Please submit the form again from this page.');
     $notice_class = 'notice-error';
     $notice_visible = 1;
