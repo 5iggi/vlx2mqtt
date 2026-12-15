@@ -238,8 +238,10 @@ Aus einem Skript mit gültigem LoxBerry-Session-Cookie:
 curl -s -X POST \
   -H "Origin: http://loxberry.local" \
   --data "ajax=statusvlx" \
-  "http://loxberry.local/plugins/vlx2mqtt/index.cgi"
+  "http://loxberry.local/admin/plugins/vlx2mqtt/index.cgi"
 ```
+
+Hinweis: Plugin-CGIs aus `htmlauth` liegen unter `/admin/plugins/<Ordner>/index.cgi` (auch erreichbar über `/auth/...`); das reine `/plugins/<Ordner>/...` ist nur der öffentliche `html`-Ordner (statische Assets). Für die Loxone-Integration ist diese URL irrelevant: Loxone kommuniziert über die MQTT-Topics und die UDP-Virtual-Inputs/-Outputs, nicht per HTTP-Aufruf an dieses CGI.
 
 ### Service-Status abfragen
 
