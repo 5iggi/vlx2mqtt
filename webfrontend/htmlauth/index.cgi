@@ -1195,6 +1195,8 @@ my $i18n_json = JSON->new->canonical(1)->encode({
     unknown        => lang('UI.UNKNOWN', 'unknown'),
     confirmRestart => lang('UI.CONFIRM_RESTART', 'Restart the VLX2MQTT service?'),
     confirmStop    => lang('UI.CONFIRM_STOP', 'Stop the VLX2MQTT service?'),
+    showPassword   => lang('UI.SHOW_PASSWORD', 'Show password'),
+    hidePassword   => lang('UI.HIDE_PASSWORD', 'Hide password'),
 });
 
 $template->param(

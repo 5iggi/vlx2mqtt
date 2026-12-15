@@ -23,11 +23,11 @@
     <h3><TMPL_VAR UI.SECTION_BASIC></h3>
     <div class="vlx-grid-2">
       <div class="vlx-field"><span class="help-inline"><label for="klf_host"><strong><TMPL_VAR UI.KLF_HOST></strong></label><span class="help-tip" tabindex="0" role="note" aria-label="<TMPL_VAR UI.HELP_TIP>" title="<TMPL_VAR HELP.KLF_HOST>">?</span></span><input id="klf_host" type="text" name="klf_host" value="<TMPL_VAR klf_host>"></div>
-      <div class="vlx-field"><span class="help-inline"><label for="klf_pw"><strong><TMPL_VAR UI.KLF_PW></strong></label><span class="help-tip" tabindex="0" role="note" aria-label="<TMPL_VAR UI.HELP_TIP>" title="<TMPL_VAR HELP.KLF_PW>">?</span></span><input id="klf_pw" type="password" autocomplete="off" name="klf_pw" value="<TMPL_VAR klf_pw>"></div>
+      <div class="vlx-field"><span class="help-inline"><label for="klf_pw"><strong><TMPL_VAR UI.KLF_PW></strong></label><span class="help-tip" tabindex="0" role="note" aria-label="<TMPL_VAR UI.HELP_TIP>" title="<TMPL_VAR HELP.KLF_PW>">?</span></span><span class="vlx-pw-wrap"><input id="klf_pw" type="password" autocomplete="off" name="klf_pw" value="<TMPL_VAR klf_pw>"><button type="button" data-role="none" class="vlx-pw-toggle" data-target="klf_pw" onclick="toggleVlxPassword(this); return false;" aria-pressed="false" aria-label="<TMPL_VAR UI.SHOW_PASSWORD>"><i class="pi pi-eye" aria-hidden="true"></i></button></span></div>
       <div class="vlx-field"><span class="help-inline"><label for="mqtt_host"><strong><TMPL_VAR UI.MQTT_HOST></strong></label><span class="help-tip" tabindex="0" role="note" aria-label="<TMPL_VAR UI.HELP_TIP>" title="<TMPL_VAR HELP.MQTT_HOST>">?</span></span><input id="mqtt_host" type="text" name="mqtt_host" value="<TMPL_VAR mqtt_host>"></div>
       <div class="vlx-field vlx-narrow"><span class="help-inline"><label for="mqtt_port"><strong><TMPL_VAR UI.MQTT_PORT></strong></label><span class="help-tip" tabindex="0" role="note" aria-label="<TMPL_VAR UI.HELP_TIP>" title="<TMPL_VAR HELP.MQTT_PORT>">?</span></span><input id="mqtt_port" type="text" inputmode="numeric" name="mqtt_port" value="<TMPL_VAR mqtt_port>"></div>
       <div class="vlx-field"><span class="help-inline"><label for="mqtt_user"><strong><TMPL_VAR UI.MQTT_USER></strong></label><span class="help-tip" tabindex="0" role="note" aria-label="<TMPL_VAR UI.HELP_TIP>" title="<TMPL_VAR HELP.MQTT_USER>">?</span></span><input id="mqtt_user" type="text" name="mqtt_user" value="<TMPL_VAR mqtt_user>"></div>
-      <div class="vlx-field"><span class="help-inline"><label for="mqtt_pw"><strong><TMPL_VAR UI.MQTT_PW></strong></label><span class="help-tip" tabindex="0" role="note" aria-label="<TMPL_VAR UI.HELP_TIP>" title="<TMPL_VAR HELP.MQTT_PW>">?</span></span><input id="mqtt_pw" type="password" autocomplete="off" name="mqtt_pw" value="<TMPL_VAR mqtt_pw>"></div>
+      <div class="vlx-field"><span class="help-inline"><label for="mqtt_pw"><strong><TMPL_VAR UI.MQTT_PW></strong></label><span class="help-tip" tabindex="0" role="note" aria-label="<TMPL_VAR UI.HELP_TIP>" title="<TMPL_VAR HELP.MQTT_PW>">?</span></span><span class="vlx-pw-wrap"><input id="mqtt_pw" type="password" autocomplete="off" name="mqtt_pw" value="<TMPL_VAR mqtt_pw>"><button type="button" data-role="none" class="vlx-pw-toggle" data-target="mqtt_pw" onclick="toggleVlxPassword(this); return false;" aria-pressed="false" aria-label="<TMPL_VAR UI.SHOW_PASSWORD>"><i class="pi pi-eye" aria-hidden="true"></i></button></span></div>
       <div class="vlx-field"><span class="help-inline"><label for="root_topic"><strong><TMPL_VAR UI.ROOT_TOPIC></strong></label><span class="help-tip" tabindex="0" role="note" aria-label="<TMPL_VAR UI.HELP_TIP>" title="<TMPL_VAR HELP.ROOT_TOPIC>">?</span></span><input id="root_topic" type="text" name="root_topic" value="<TMPL_VAR root_topic>"></div>
     </div>
     <p style="margin-top:1em;"><button data-role="none" type="submit" name="save" value="1" class="vlx-button vlx-button-primary"><i aria-hidden="true" class="pi pi-check"></i><span><TMPL_VAR UI.SAVE></span></button></p>
@@ -136,6 +136,16 @@ function stopService() {
     if (d.error) { setServiceState(I18N.stopFailed, 'red', '-', I18N.unknown); return; }
     setTimeout(loadServiceStatus, 1000);
   }).catch(() => setServiceState(I18N.stopFailed, 'red', '-', I18N.unknown));
+}
+function toggleVlxPassword(btn) {
+  const input = document.getElementById(btn.getAttribute('data-target'));
+  if (!input) { return; }
+  const show = input.type === 'password';
+  input.type = show ? 'text' : 'password';
+  btn.setAttribute('aria-pressed', show ? 'true' : 'false');
+  btn.setAttribute('aria-label', show ? I18N.hidePassword : I18N.showPassword);
+  const icon = btn.querySelector('i');
+  if (icon) { icon.className = show ? 'pi pi-eye-slash' : 'pi pi-eye'; }
 }
 setInterval(loadServiceStatus, 5000);
 document.addEventListener('DOMContentLoaded', loadServiceStatus);

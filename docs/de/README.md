@@ -190,7 +190,7 @@ preventive_recovery_hours = 0
 Die LoxBerry-Weboberfläche bietet:
 
 - KLF-Konfiguration
-- MQTT-Konfiguration
+- MQTT-Konfiguration (Auge-Symbol an den Passwortfeldern zum Ein-/Ausblenden)
 - Topic-Identifier-Auswahl
 - Regen-Polling-Einstellungen inkl. `rain_read_timeout` und Recovery-Skip
 - Recovery-Einstellungen

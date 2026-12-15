@@ -190,7 +190,7 @@ preventive_recovery_hours = 0
 The LoxBerry web interface provides:
 
 - KLF configuration
-- MQTT configuration
+- MQTT configuration (eye-symbol toggle to show/hide each password field)
 - topic identifier selection
 - rain polling settings including `rain_read_timeout` and recovery skip
 - recovery settings

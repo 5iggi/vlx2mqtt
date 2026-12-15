@@ -279,6 +279,39 @@ Struktur:
   -webkit-box-shadow: 0 0 0 3px var(--vlx-focus-ring), var(--vlx-shadow-inset) !important;
 }
 
+/* Password visibility toggle (eye button inside the field) */
+.vlx-pw-wrap {
+  position: relative;
+  display: block;
+  /* Same width as the input itself (inputs are capped at --vlx-control-width),
+     so the toggle button sits at the input's right edge, not the column's. */
+  width: 100%;
+  max-width: min(var(--vlx-control-width), 100%);
+}
+
+.vlx-pw-wrap input[type="password"],
+.vlx-pw-wrap input[type="text"] {
+  padding-right: 2.4em !important;
+}
+
+.vlx-pw-toggle {
+  position: absolute;
+  right: .35em;
+  top: 50%;
+  transform: translateY(-50%);
+  background: none;
+  border: 0;
+  padding: .15em .25em;
+  cursor: pointer;
+  color: var(--vlx-muted);
+  line-height: 1;
+}
+
+.vlx-pw-toggle:focus-visible {
+  outline: 2px solid var(--vlx-primary);
+  outline-offset: 1px;
+}
+
 /* ------------------------------------------------------------------------
 05 Selects
 ------------------------------------------------------------------------ */
