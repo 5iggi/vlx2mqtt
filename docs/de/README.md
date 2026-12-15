@@ -318,13 +318,13 @@ Das laufende Python-Programm schreibt weiterhin in die feste Logdatei:
 /opt/loxberry/log/plugins/vlx2mqtt/vlx2mqtt.log
 ```
 
-Damit diese Datei auch in der LoxBerry-Logliste erscheint, wird sie bei Installation oder Upgrade über das LoxBerry Logging SDK registriert. Die Registrierung erfolgt über:
+Das Daemon-Log wird bewusst **nicht** als Logging-SDK-Session registriert: Die tägliche LoxBerry-Log-Pflege (`log_maint.pl`) löscht Session-Dateien, die älter als 60 Tage sind oder über 24 Sessions pro Paket/Name hinausgehen — mit registriertem Live-Log würde sie die aktive Datei löschen. Das folgende Skript stellt daher nur die Datei sicher und entfernt alte Session-Einträge; das Log bleibt in der Legacy-Dateiliste des Log Managers und auf der Plugin-Logs-Seite dieses Plugins sichtbar. Das Skript:
 
 ```text
 /opt/loxberry/bin/plugins/vlx2mqtt/register_daemon_log.sh
 ```
 
-Dieses Skript ist kein dauerhaft laufender Dienst. Es dient der Log-Registrierung während Installation/Upgrade und kann bei Bedarf manuell erneut ausgeführt werden, zum Beispiel wenn die LoxBerry-Logdatenbank bereinigt oder neu aufgebaut wurde.
+Dieses Skript ist kein dauerhaft laufender Dienst. Es stellt die Logdatei sicher und entfernt alte Session-Einträge; es läuft bei Installation/Upgrade und kann bei Bedarf manuell erneut ausgeführt werden.
 
 Log-Rotation: Der Daemon öffnet die Logdatei automatisch neu, wenn sie extern umbenannt oder gelöscht wird (z. B. durch die LoxBerry-Logbereinigung), und rotiert sie größenbasiert bei `log_max_bytes` (Standard 5 MB) mit `log_backup_count` nummerierten Backups (`vlx2mqtt.log.1`, `.2`, ...) im selben Ordner. Ältere Einträge bleiben dadurch auf der Platte erhalten, auch wenn sie die im Log-Viewer angezeigte Hauptdatei verlassen. Fenster-/Rollladenbewegungen werden auf INFO-Level protokolliert: Befehl empfangen, Start/Stopp der Bewegung, Endpositionen immer, Zwischenpositionen gedrosselt (alle 5 % Verfahrweg oder 30 s). Regenänderungen und KLF-Statuswechsel werden ebenfalls geloggt.
 

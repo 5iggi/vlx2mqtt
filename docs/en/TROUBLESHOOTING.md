@@ -35,7 +35,7 @@ sudo systemctl restart vlx2mqtt.service
 tail -f /opt/loxberry/log/plugins/vlx2mqtt/vlx2mqtt.log
 ```
 
-The daemon reopens the log file automatically if it is renamed/deleted externally (e.g. by LoxBerry log cleanup) and rotates it by size, keeping numbered backups (`vlx2mqtt.log.1`, … — count configurable via `log_backup_count`, default 5) next to it. If the log seems to "lose" older entries, check those backup files too.
+The daemon reopens the log file automatically if it is renamed/deleted externally (e.g. by LoxBerry log cleanup) and rotates it by size, keeping numbered backups (`vlx2mqtt.log.1`, … — count configurable via `log_backup_count`, default 5) next to it. If the file is deleted externally, the handler first rescues the previous content (still reachable via the open file descriptor) as the newest backup file before reopening the log. Note: LoxBerry's daily maintenance may also gzip+truncate the log at ≥3 MB or ≥30 days old (archive as `vlx2mqtt.log.gz` next to the file, truncated in place — the `.gz` is not listed in the Plugin-Logs overview). If the log seems to "lose" older entries, check those backup files too.
 
 ## Log view and LoxBerry log list
 
@@ -48,7 +48,7 @@ Plugin logs    -> plugin log overview (daemon files incl. backups)
 
 `Show log` opens the LoxBerry Log Viewer without `only=once` so auto-scroll can remain active. `Plugin logs` shows this plugin's log overview: the daemon log files (incl. rotated backups `vlx2mqtt.log.1`, …, linked into the Log Viewer). It deliberately does not show other packages' logs or Log Manager session entries, whose links all pointed to the same rotating daemon log file (their time ranges are no longer in the file after rotation).
 
-If `vlx2mqtt.log` does not appear in the LoxBerry log list, the registration can be run manually:
+The daemon log is deliberately not registered as a Log Manager session (LoxBerry's daily log maintenance would delete the live file as an "old session" after 60 days / beyond 24 sessions). It is listed by the Log Manager's legacy file list and on this plugin's Plugin-Logs page. To ensure the log file exists and remove legacy session entries, run manually:
 
 ```bash
 /opt/loxberry/bin/plugins/vlx2mqtt/register_daemon_log.sh
@@ -68,7 +68,7 @@ The service should be started through the wrapper:
 /opt/loxberry/bin/plugins/vlx2mqtt/vlx2mqtt_daemon.pl
 ```
 
-The wrapper starts the Python daemon. Log registration is handled by `register_daemon_log.sh` during installation/upgrade or manually during repair, not on every daemon start.
+The wrapper starts the Python daemon. Ensuring the log file and removing legacy session entries is handled by `register_daemon_log.sh` during installation/upgrade or manually during repair, not on every daemon start.
 
 ## Check MQTT
 

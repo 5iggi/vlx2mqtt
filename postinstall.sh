@@ -170,7 +170,7 @@ for helper in "$PBIN/register_daemon_log.sh" "$PBIN/vlx2mqtt_daemon.pl"; do
   fi
 done
 if [ -f "$PBIN/register_daemon_log.sh" ]; then
-  "$PBIN/register_daemon_log.sh" >/dev/null 2>&1 || echo "<WARNING> Daemon log registration failed (see register_daemon_log.sh output)"
+  "$PBIN/register_daemon_log.sh" >/dev/null 2>&1 || echo "<WARNING> Ensuring daemon log file / legacy session cleanup failed (see register_daemon_log.sh output)"
 fi
 
 # Python-Skript ausführbar setzen

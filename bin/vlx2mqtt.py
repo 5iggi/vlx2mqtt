@@ -938,8 +938,89 @@ class WatchedRotatingFileHandler(WatchedFileHandler):
             except Exception:
                 pass
 
+    def _rescue_deleted_logfile(self):
+        """Preserve content if our log file was deleted/replaced externally.
+
+        The open stream still points to the previous inode; its content
+        would be lost when the parent handler closes it on reopen. Read it
+        back via /proc/self/fd (Linux) and keep it as the newest backup
+        (.1, shifting older backups), exactly like a size rotation.
+        Best-effort only: every failure is swallowed so logging never breaks.
+        """
+        if self.stream is None:
+            return
+        try:
+            st_stream = os.fstat(self.stream.fileno())
+        except Exception:
+            return
+        try:
+            st_path = os.stat(self.baseFilename)
+            if st_path.st_ino == st_stream.st_ino and st_path.st_dev == st_stream.st_dev:
+                return
+        except FileNotFoundError:
+            pass
+        except Exception:
+            return
+
+        if not os.path.exists("/proc/self/fd"):
+            return
+        try:
+            self.flush()
+        except Exception:
+            pass
+        try:
+            # Size snapshot AFTER flush so buffered tail bytes are included.
+            size = os.fstat(self.stream.fileno()).st_size
+            if size <= 0:
+                return
+        except Exception:
+            return
+        try:
+            fd = os.open(f"/proc/self/fd/{self.stream.fileno()}", os.O_RDONLY)
+        except Exception:
+            return
+        try:
+            if self.backupCount >= 1:
+                for i in range(self.backupCount - 1, 0, -1):
+                    src = f"{self.baseFilename}.{i}"
+                    dst = f"{self.baseFilename}.{i + 1}"
+                    if os.path.exists(src):
+                        os.replace(src, dst)
+                rescue_path = f"{self.baseFilename}.1"
+            else:
+                rescue_path = self.baseFilename + ".rescued"
+            marker = f"# Rescued from externally deleted log file at {datetime.now(timezone.utc).isoformat()}\n".encode("utf-8")
+            # Stream copy (no whole-file RAM buffer), created directly 0640.
+            out_fd = os.open(rescue_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o640)
+            try:
+                view = memoryview(marker)
+                while view:
+                    n_written = os.write(out_fd, view)
+                    view = view[n_written:]
+                offset = 0
+                while offset < size:
+                    chunk = os.pread(fd, min(65536, size - offset), offset)
+                    if not chunk:
+                        break
+                    view = memoryview(chunk)
+                    while view:
+                        n_written = os.write(out_fd, view)
+                        view = view[n_written:]
+                    offset += len(chunk)
+            finally:
+                os.close(out_fd)
+        except Exception:
+            pass
+        finally:
+            try:
+                os.close(fd)
+            except Exception:
+                pass
+
     def emit(self, record):
         try:
+            if self.stream is not None:
+                self._rescue_deleted_logfile()
             if self.stream is not None and self.maxBytes > 0:
                 try:
                     st_stream = os.fstat(self.stream.fileno())
@@ -2613,6 +2694,10 @@ async def publish_health_task():
 
     while True:
         try:
+            if not os.path.exists(LOGFILE):
+                # External deletion while idle: this very log call triggers
+                # the handler's rescue of the previous file content (.1).
+                logging.warning("Log file disappeared (external deletion?) - previous content is rescued as backup by the log handler")
             # Full republication once a minute: clearing the dedup memory
             # makes publish_bridge_status resend every status/code/health
             # topic, so no retained status can stay stale for long.

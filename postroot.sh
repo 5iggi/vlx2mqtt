@@ -68,7 +68,7 @@ fi
 # The frontend lists the daemon log files (incl. rotated backups) from this folder.
 if [ -f "$PBIN/register_daemon_log.sh" ]; then
   chmod 755 "$PBIN/register_daemon_log.sh" 2>/dev/null || true
-  "$PBIN/register_daemon_log.sh" >/dev/null 2>&1 || echo "<WARNING> Daemon log registration failed (see register_daemon_log.sh output)"
+  "$PBIN/register_daemon_log.sh" >/dev/null 2>&1 || echo "<WARNING> Ensuring daemon log file / legacy session cleanup failed (see register_daemon_log.sh output)"
 fi
 if [ -f "$PBIN/vlx2mqtt_daemon.pl" ]; then
   chmod 755 "$PBIN/vlx2mqtt_daemon.pl" 2>/dev/null || true

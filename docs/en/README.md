@@ -318,13 +318,13 @@ The running Python service continues to write to the fixed log file:
 /opt/loxberry/log/plugins/vlx2mqtt/vlx2mqtt.log
 ```
 
-To make this file appear in the LoxBerry log list, it is registered through the LoxBerry Logging SDK during installation or upgrade. The registration helper is:
+The daemon log is deliberately **not** registered as a Logging SDK session: LoxBerry's daily log maintenance (`log_maint.pl`) deletes session files older than 60 days or beyond 24 sessions per package/name — with the live daemon log registered, it would unlink the active file. The helper below therefore only ensures the file exists and removes legacy session entries; the log remains listed by the Log Manager's legacy file list and by this plugin's Plugin-Logs page. The helper is:
 
 ```text
 /opt/loxberry/bin/plugins/vlx2mqtt/register_daemon_log.sh
 ```
 
-This script is not a permanently running component. It is used for log registration during installation or upgrade and can be executed manually if needed, for example after the LoxBerry log database has been cleaned or rebuilt.
+This script is not a permanently running component. It ensures the log file exists and removes legacy session entries; it runs during installation/upgrade and can be executed manually if needed.
 
 Log rotation: the daemon reopens the log file automatically if it is renamed or deleted externally (e.g. by LoxBerry log cleanup), and rotates it by size at `log_max_bytes` (default 5 MB), keeping `log_backup_count` numbered backups (`vlx2mqtt.log.1`, `.2`, ...) in the same folder. Older entries therefore remain on disk even when they leave the current main file shown in the log viewer. Window/shutter movements are logged at INFO level: command received, moving start/stop, terminal positions always, and intermediate positions throttled (every 5% travelled or 30 s). Rain changes and KLF status transitions are also logged.
 

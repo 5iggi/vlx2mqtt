@@ -35,7 +35,7 @@ sudo systemctl restart vlx2mqtt.service
 tail -f /opt/loxberry/log/plugins/vlx2mqtt/vlx2mqtt.log
 ```
 
-Der Daemon öffnet die Logdatei automatisch neu, wenn sie extern umbenannt/gelöscht wird (z. B. durch die LoxBerry-Logbereinigung), und rotiert sie größenbasiert mit nummerierten Backups (`vlx2mqtt.log.1`, … — Anzahl per `log_backup_count` konfigurierbar, Standard 5) daneben. Wirken ältere Einträge „verschwunden“, auch diese Backup-Dateien prüfen.
+Der Daemon öffnet die Logdatei automatisch neu, wenn sie extern umbenannt/gelöscht wird (z. B. durch die LoxBerry-Logbereinigung), und rotiert sie größenbasiert mit nummerierten Backups (`vlx2mqtt.log.1`, … — Anzahl per `log_backup_count` konfigurierbar, Standard 5) daneben. Wird die Datei extern gelöscht, sichert der Handler den bisherigen Inhalt (noch über den offenen Dateideskriptor erreichbar) als neueste Backup-Datei, bevor die Logdatei neu angelegt wird. Hinweis: Die tägliche LoxBerry-Log-Pflege kann das Log ab ≥3 MB bzw. ≥30 Tagen Alter zusätzlich als `.gz` archivieren und in-place trunkieren (Archiv `vlx2mqtt.log.gz` neben der Datei, wird in der Plugin-Logs-Übersicht nicht gelistet). Wirken ältere Einträge „verschwunden“, auch diese Backup-Dateien prüfen.
 
 ## Logansicht und LoxBerry-Logliste
 
@@ -48,7 +48,7 @@ Plugin-Logs    -> Plugin-Logübersicht (Daemon-Dateien inkl. Backups)
 
 `Log anzeigen` öffnet den LoxBerry Log Viewer ohne `only=once`, damit Auto-Scroll aktiv bleiben kann. `Plugin-Logs` zeigt die Logübersicht dieses Plugins: die Daemon-Logdateien (inkl. rotierte Backups `vlx2mqtt.log.1`, …, verlinkt in den Log Viewer). Logs anderer Pakete und Log-Manager-Sessions-Einträge werden bewusst nicht gezeigt, deren Links zeigten alle auf dieselbe rotierende Daemon-Logdatei (ihre Zeiträume sind nach der Rotation nicht mehr in der Datei enthalten).
 
-Wenn `vlx2mqtt.log` nicht in der LoxBerry-Logliste angezeigt wird, kann die Registrierung manuell erneut ausgeführt werden:
+Das Daemon-Log ist bewusst nicht als Log-Manager-Session registriert (die tägliche LoxBerry-Log-Pflege würde die Live-Datei als „alte Session“ nach 60 Tagen bzw. ab 24 Sessions löschen). Es erscheint in der Legacy-Dateiliste des Log Managers und auf der Plugin-Logs-Seite dieses Plugins. Zum Sicherstellen der Logdatei und Entfernen alter Session-Einträge manuell ausführen:
 
 ```bash
 /opt/loxberry/bin/plugins/vlx2mqtt/register_daemon_log.sh
@@ -68,7 +68,7 @@ Der Dienst sollte über den Wrapper gestartet werden:
 /opt/loxberry/bin/plugins/vlx2mqtt/vlx2mqtt_daemon.pl
 ```
 
-Der Wrapper startet den Python-Daemon. Die Logregistrierung erfolgt über `register_daemon_log.sh` bei Installation/Upgrade oder manuell bei einer Reparatur, nicht bei jedem Daemon-Start.
+Der Wrapper startet den Python-Daemon. Das Sicherstellen der Logdatei und das Entfernen alter Session-Einträge erfolgt über `register_daemon_log.sh` bei Installation/Upgrade oder manuell bei einer Reparatur, nicht bei jedem Daemon-Start.
 
 ## MQTT prüfen
 
