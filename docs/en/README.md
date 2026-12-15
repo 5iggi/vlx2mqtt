@@ -79,7 +79,7 @@ Restart service:
 sudo systemctl restart vlx2mqtt.service
 ```
 
-Updates preserve your existing configuration: before an update, the config folder is backed up next to the log file (and to a `/tmp` fallback), and restored afterwards. The daemon also keeps a last-known-good copy (`/opt/loxberry/log/plugins/vlx2mqtt/.config-backup/vlx2mqtt.cfg`) as a further safety net.
+Updates preserve your existing configuration: before an update, the config folder is backed up next to the log file (and to a `/tmp` fallback), restored afterwards, and the backups are removed again — no credential copies are kept in the log folder permanently.
 
 ## Configuration
 

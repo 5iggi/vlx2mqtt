@@ -109,6 +109,12 @@ if [ -d "/tmp/vlx2mqtt-upgrade" ] && [ ! -L "/tmp/vlx2mqtt-upgrade" ]; then
     { echo "<WARNING> Could not remove leftover upgrade backup"; FAIL=1; }
 fi
 
+if [ -d "$PLOG/.config-backup" ] && [ ! -L "$PLOG/.config-backup" ]; then
+  rm -rf "$PLOG/.config-backup" && \
+    echo "<OK> Removed legacy config-backup from the log folder" || \
+    { echo "<WARNING> Could not remove legacy config-backup"; FAIL=1; }
+fi
+
 if [ "$FAIL" -ne 0 ]; then
   echo "<WARNING> vlx2mqtt uninstall cleanup finished with warnings"
   exit 1

@@ -897,55 +897,10 @@ async def read_rain_state(node) -> tuple[Optional[bool], Optional[int]]:
 # Logging
 # ============================================================
 
-def _update_config_backup():
-    """Keep a last-known-good copy of the live config next to the log file.
-
-    The log directory survives plugin file replacement during updates, so
-    postinstall/postupgrade can restore settings from here even if the
-    config directory was wiped or the pre/postupgrade hooks did not run.
-    Placeholder configs (fresh-install defaults) never overwrite a real
-    backup.
-    """
-    try:
-        klf_pw = str(CFG.get("klf_pw") or "")
-        mqtt_pw = str(CFG.get("mqtt_pw") or "")
-        # Never let a placeholder config overwrite a real backup. An empty
-        # MQTT password (anonymous broker) is fine - the KLF password and
-        # all other settings are still worth preserving.
-        if not klf_pw or klf_pw == "KLF_WiFi_PASSWORT":
-            return
-        # NOTE: a placeholder MQTT password alone does not block the backup:
-        # the KLF credentials/settings are still worth preserving (e.g.
-        # anonymous local broker with the prefilled placeholder untouched).
-        if not os.path.isfile(CFG_PATH):
-            return
-        # Canonical plugin log dir (where postinstall/postupgrade look),
-        # even if a custom logfile subpath is configured.
-        _plugin_log_dir = "/opt/loxberry/log/plugins/vlx2mqtt"
-        _log_dir = os.path.dirname(LOGFILE)
-        if _log_dir == _plugin_log_dir or _log_dir.startswith(_plugin_log_dir + os.sep):
-            backup_dir = os.path.join(_plugin_log_dir, ".config-backup")
-        else:
-            backup_dir = os.path.join(_log_dir, ".config-backup")
-        os.makedirs(backup_dir, exist_ok=True)
-        try:
-            os.chmod(backup_dir, 0o700)
-        except Exception:
-            pass
-        dest = os.path.join(backup_dir, "vlx2mqtt.cfg")
-        with open(CFG_PATH, "rb") as fh:
-            data = fh.read()
-        if os.path.isfile(dest):
-            with open(dest, "rb") as fh:
-                if fh.read() == data:
-                    return
-        tmp = dest + ".tmp"
-        with open(tmp, "wb") as fh:
-            fh.write(data)
-        os.chmod(tmp, 0o600)
-        os.replace(tmp, dest)
-    except Exception:
-        logging.warning("could not update config backup", exc_info=True)
+# NOTE: there is deliberately no standing config copy next to the log file.
+# Credential backups exist only temporarily during an update (preupgrade ->
+# postupgrade, removed afterwards); a permanent copy in the log directory
+# would be reachable through the LoxBerry Log Viewer by path.
 
 
 class WatchedRotatingFileHandler(WatchedFileHandler):
@@ -1090,10 +1045,9 @@ def setup_logging() -> None:
                 "enable mqtt_tls or use a local broker",
                 _host,
             )
-    _update_config_backup()
     if not os.path.exists(CFG_PATH):
         logging.warning(
-            "Config file NOT FOUND: %s - running with built-in defaults (settings may have been lost during an update; a backup copy is kept next to the log file)",
+            "Config file NOT FOUND: %s - running with built-in defaults (settings may have been lost during an update)",
             CFG_PATH,
         )
     logging.info(

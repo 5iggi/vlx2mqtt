@@ -79,7 +79,7 @@ Dienst neu starten:
 sudo systemctl restart vlx2mqtt.service
 ```
 
-Updates erhalten deine vorhandene Konfiguration: Vor einem Update wird der Config-Ordner neben der Logdatei (plus `/tmp`-Fallback) gesichert und danach wiederhergestellt. Der Daemon hält zusätzlich eine „last known good“-Kopie (`/opt/loxberry/log/plugins/vlx2mqtt/.config-backup/vlx2mqtt.cfg`) als weiteres Sicherheitsnetz.
+Updates erhalten deine vorhandene Konfiguration: Vor einem Update wird der Config-Ordner neben der Logdatei (plus `/tmp`-Fallback) gesichert, danach wiederhergestellt und die Sicherungen wieder entfernt — es bleiben keine Credential-Kopien dauerhaft im Logordner.
 
 ## Konfiguration
 

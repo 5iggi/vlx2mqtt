@@ -46,7 +46,7 @@ BUNDLED_EXAMPLE_CFG="$PCONFIG/vlx2mqtt_example.cfg"
 # If the live config is missing or still an untouched placeholder (plugin
 # dir was replaced during an update), restore the most recent backup BEFORE
 # seeding any defaults. Candidates: preupgrade backups (log dir / /tmp
-# fallback / legacy) and the daemon's known-good copy next to the log file.
+# fallback / legacy) and the legacy known-good copy (pre-1.0.10) next to the log file.
 RESTORE_NEEDED=""
 if [ ! -f "$CFGFILE" ]; then
   RESTORE_NEEDED=1
@@ -69,6 +69,14 @@ if [ -n "$RESTORE_NEEDED" ]; then
       fi
     fi
   done
+fi
+
+# The standing known-good copy in the log folder was discontinued (credentials
+# do not belong into the log area permanently): after a possible one-time
+# restore above, remove the legacy directory for good.
+if [ -d "$PLOGS/.config-backup" ] && [ ! -L "$PLOGS/.config-backup" ]; then
+  rm -rf "$PLOGS/.config-backup"
+  echo "<INFO> Removed legacy config-backup from the log folder"
 fi
 
 # Default-Konfiguration nur beim ersten Installieren anlegen.

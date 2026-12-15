@@ -158,14 +158,7 @@ Der Daemon veröffentlicht alle Bridge-Status-Topics jede Minute und bei jeder M
 
 ## Einstellungen nach einem Update verloren
 
-Updates sichern den Config-Ordner vor dem Ersetzen der Plugin-Dateien (primär im Plugin-Logordner, Fallback in `/tmp/vlx2mqtt-upgrade`) und stellen ihn in `postinstall`/`postupgrade` wieder her. Der Daemon hält zusätzlich eine Last-known-good-Kopie unter `/opt/loxberry/log/plugins/vlx2mqtt/.config-backup/vlx2mqtt.cfg`. Enthält die Live-Config nach einem Update noch Platzhalter (`KLF_WiFi_PASSWORT` / `MQTT_PASSWORT`), die neueste Sicherung manuell zurückkopieren:
-
-```bash
-cp /opt/loxberry/log/plugins/vlx2mqtt/.config-backup/vlx2mqtt.cfg \
-   /opt/loxberry/config/plugins/vlx2mqtt/vlx2mqtt.cfg
-chmod 600 /opt/loxberry/config/plugins/vlx2mqtt/vlx2mqtt.cfg
-sudo systemctl restart vlx2mqtt.service
-```
+Updates sichern den Config-Ordner vor dem Ersetzen der Plugin-Dateien (primär im Plugin-Logordner, Fallback in `/tmp/vlx2mqtt-upgrade`), stellen ihn in `postinstall`/`postupgrade` wieder her und entfernen die Sicherungen danach wieder. Credential-Sicherungen werden bewusst nicht dauerhaft im Logordner abgelegt. Enthält die Live-Config nach einem Update noch Platzhalter (`KLF_WiFi_PASSWORT` / `MQTT_PASSWORT`), die Einstellungen in der Weboberfläche erneut eintragen (eine evtl. erhaltene `vlx2mqtt.cfg.upgrade-backup` im Config-Ordner kann als Vorlage dienen).
 
 ## Recovery löst nicht aus
 

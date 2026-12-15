@@ -41,14 +41,15 @@ case "$PTEMPDIR" in
     *) LEGACY_BACKUPROOT="/tmp/${PTEMPDIR}_upgrade" ;;
 esac
 
-# Last-known-good config copy maintained by the daemon next to the log file.
+# Legacy last-known-good config copy (pre-1.0.10; removed after use).
 KNOWNGOOD_CFG="${LBPLOG_SAFE}/${PDIR}/.config-backup/vlx2mqtt.cfg"
 
-# All upgrade backups contain credentials: remove them on every exit path
-# (the known-good copy is NOT removed - it is the standing fallback).
+# All upgrade backups contain credentials: remove them on every exit path.
+# The legacy .config-backup dir (standing copy from <1.0.10) is removed here
+# as well - after a possible one-time restore from it during this run.
 cleanup_upgrade_backups() {
     local d
-    for d in "$LOGBACKUPROOT" "$TMPBACKUPROOT" "$LEGACY_BACKUPROOT"; do
+    for d in "$LOGBACKUPROOT" "$TMPBACKUPROOT" "$LEGACY_BACKUPROOT" "${LBPLOG_SAFE}/${PDIR}/.config-backup"; do
         if [ -n "$d" ] && [ -d "$d" ]; then
             rm -rf "$d"
         fi
@@ -130,7 +131,7 @@ if [ -n "$RESTORE_SRC" ]; then
 fi
 
 if [ "$RESTORED" -ne 1 ]; then
-    # Last resort: daemon-maintained known-good copy - but only when the
+    # Last resort: legacy known-good copy (pre-1.0.10) - but only when the
     # live config is missing or still an untouched placeholder default,
     # never over real user settings.
     if [ -f "$KNOWNGOOD_CFG" ] && { [ ! -f "$CFGFILE" ] || grep -q "KLF_WiFi_PASSWORT" "$CFGFILE" 2>/dev/null; }; then
