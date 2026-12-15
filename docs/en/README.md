@@ -212,13 +212,38 @@ The daemon log files are listed directly from the plugin log folder (in a LoxBer
 
 ## index.cgi AJAX / JSON endpoints
 
-In addition to the normal web interface, `index.cgi` provides simple AJAX / JSON endpoints.
+In addition to the normal web interface, `index.cgi` provides simple AJAX / JSON endpoints. They are used by the web interface itself via `fetch()` POST requests with a form-encoded body.
+
+**Requirements for every `ajax` action:**
+
+- LoxBerry admin login (the endpoints live under `htmlauth` and need a valid session cookie)
+- Method **POST** only — GET calls are rejected
+- Same-origin check: the request must carry an `Origin` (or `Referer`) header matching the `Host` header. Requests without these headers — e.g. a plain browser URL or a bare `curl` call — are rejected with `{"error":1,"message":"CSRF check failed"}`.
+- Errors are reported in the JSON body (`error: 1` plus `message`); the HTTP status remains `200`.
+
+From the browser on the same origin (as the web interface does):
+
+```javascript
+fetch('index.cgi', {
+  method: 'POST',
+  headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+  body: 'ajax=statusvlx'
+}).then(r => r.json());
+```
+
+From a script holding a valid LoxBerry session cookie:
+
+```bash
+# add -b "<cookie-name>=<value>" with a valid LoxBerry session cookie
+curl -s -X POST \
+  -H "Origin: http://loxberry.local" \
+  --data "ajax=statusvlx" \
+  "http://loxberry.local/plugins/vlx2mqtt/index.cgi"
+```
 
 ### Query service status
 
-```text
-index.cgi?ajax=statusvlx
-```
+POST body: `ajax=statusvlx`
 
 Returns, among other fields:
 
@@ -232,39 +257,31 @@ Returns, among other fields:
 }
 ```
 
+`state` is the `systemctl is-active` result and `message` is `OK` while the service is active. `klf_status` comes from the retained `<root_topic>/status_live` topic and is cross-checked against `status_detail`/`health` when that value is `klf_connecting`/`starting` or reading it fails.
+
 ### Restart service
 
-```text
-index.cgi?ajax=restartvlx
-```
-
-Restarts `vlx2mqtt.service`.
+POST body: `ajax=restartvlx` — restarts `vlx2mqtt.service` and returns `{error, action, state, pid, message}` (`error: 0` on success).
 
 ### Stop service
 
-```text
-index.cgi?ajax=stopvlx
-```
-
-Stops `vlx2mqtt.service`.
+POST body: `ajax=stopvlx` — stops `vlx2mqtt.service` and returns the same JSON shape as restart.
 
 ### Read MQTT topic once
 
-```text
-index.cgi?ajax=gettopic&topic=vlx2mqtt/status_live
-```
+POST body: `ajax=gettopic&topic=<topic>` (URL-encoded), e.g. `ajax=gettopic&topic=vlx2mqtt%2Fstatus_live`.
 
-Reads one MQTT topic once and returns the payload as JSON.
+Reads one MQTT topic once (with the configured broker credentials, `-C 1 -W 2`) and returns `{error, topic, payload, message}`. The topic must be `<root_topic>` itself or below it; wildcards (`+`, `#`) and `$SYS/...` topics are rejected.
 
 ### Optional: Secure PIN
 
-If used, a secure PIN parameter can be added:
+If used, a secure PIN parameter can be added to the POST body:
 
 ```text
-index.cgi?ajax=statusvlx&secpin=1234
+ajax=statusvlx&secpin=1234
 ```
 
-Note: The PIN is only an additional check — a supplied invalid PIN is rejected, a missing PIN is not treated as an error. The primary protection is the LoxBerry admin login plus the same-origin check: all `ajax` actions and saving now require POST with an Origin/Referer from the same site (CSRF protection); GET calls are rejected.
+Note: The PIN is only an additional check — a supplied invalid PIN is rejected (`{"error":1,"message":"Invalid PIN"}`, reported before the CSRF check), a missing PIN is not treated as an error. The primary protection is the LoxBerry admin login plus the same-origin check described above.
 
 ### Supported `ajax` values
 
