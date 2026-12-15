@@ -1,51 +1,55 @@
 <p align="center">
-  <img src="icons/icon.svg" alt="VLX2MQTT logo" width="120">
+  <img src="../icons/icon.svg" alt="VLX2MQTT logo" width="120">
 </p>
 
-<h1 align="center">VLX2MQTT</h1>
+<h1 align="center">VLX2MQTT Documentation</h1>
 
 <p align="center">
-  <strong>MQTT bridge for VELUX KLF200 / Homecontrol IO running as a LoxBerry plugin</strong>
+  <strong>LoxBerry · MQTT · VELUX KLF200 · Loxone Config Export</strong>
 </p>
 
 <p align="center">
   <img alt="LoxBerry" src="https://img.shields.io/badge/LoxBerry-Plugin-66AA00?style=flat-square">
   <img alt="MQTT" src="https://img.shields.io/badge/MQTT-Bridge-blue?style=flat-square">
-  <img alt="VELUX KLF200" src="https://img.shields.io/badge/VELUX-KLF200-red?style=flat-square">
-  <img alt="Python" src="https://img.shields.io/badge/Python-3.x-3776AB?style=flat-square&logo=python&logoColor=white">
-  <img alt="License" src="https://img.shields.io/badge/License-MIT-lightgrey?style=flat-square">
+  <img alt="Loxone" src="https://img.shields.io/badge/Loxone-Export-orange?style=flat-square">
+  <img alt="Status Codes" src="https://img.shields.io/badge/Status-*_code-success?style=flat-square">
 </p>
 
-VLX2MQTT connects a LoxBerry system directly to a VELUX KLF200 / Homecontrol IO gateway, publishes device states via MQTT and accepts MQTT commands for windows, shutters and blinds.
+## Welcome
 
-## Documentation
+This is the documentation start page for **VLX2MQTT**. It is intended as the single entry point for the LoxBerry plugin web frontend and for GitHub visitors.
+
+VLX2MQTT is a LoxBerry plugin that connects to a **VELUX KLF200 / Homecontrol IO** gateway, publishes device states via MQTT and accepts MQTT control commands. It also provides a **Loxone Config export** for virtual UDP inputs and virtual outputs.
+
+## Choose your language
 
 <p align="center">
-  <a href="docs/README.md"><img alt="Hub" src="https://img.shields.io/badge/Docs-Hub-f59e0b?style=for-the-badge"></a>
-  <a href="docs/de/README.md"><img alt="Deutsch" src="https://img.shields.io/badge/Docs-DE-1f6feb?style=for-the-badge"></a>
-  <a href="docs/en/README.md"><img alt="English" src="https://img.shields.io/badge/Docs-EN-2ea043?style=for-the-badge"></a>
+  <a href="de/README.md">
+    <img alt="Deutsch" src="https://img.shields.io/badge/🇩🇪-Deutsch-1f6feb?style=for-the-badge">
+  </a>
+  &nbsp;
+  <a href="en/README.md">
+    <img alt="English" src="https://img.shields.io/badge/🇬🇧-English-2ea043?style=for-the-badge">
+  </a>
 </p>
 
-## Key features
+## Quick start
 
-- MQTT bridge for **VELUX KLF200 / Homecontrol IO**
-- Runs as a **LoxBerry plugin** and `systemd` service
-- Publishes positions, movement states and diagnostics via MQTT
-- Controls devices with `UP`, `DOWN`, `OPEN`, `CLOSE`, `STOP` and numeric target positions `0..100`
-- Supports topic identifiers by device `name` or numeric `node_id`
-- Optional indirect rain status for supported windows
-- Optional external recovery / power-cycle trigger for unstable KLF connections
-- Numeric `*_code` status topics for Loxone and other visualization systems
-- Loxone Config export for `VIU_VLX2MQTT.xml` and `VO_VLX2MQTT.xml`
-- Optional MQTT TLS and automatic KLF reconnect (also after external power-cycles)
+### 1. Install and configure
 
-## Quick MQTT example
+Configure KLF200 and MQTT connection in the LoxBerry web frontend or in:
 
 ```text
-vlx2mqtt/Fenster_links/position
-vlx2mqtt/Fenster_links/moving
-vlx2mqtt/Fenster_links/set
+/opt/loxberry/config/plugins/vlx2mqtt/vlx2mqtt.cfg
 ```
+
+### 2. Check MQTT output
+
+```bash
+mosquitto_sub -v -t 'vlx2mqtt/#'
+```
+
+### 3. Control a device
 
 ```text
 vlx2mqtt/Fenster_links/set = DOWN
@@ -53,36 +57,73 @@ vlx2mqtt/Fenster_links/set = STOP
 vlx2mqtt/Fenster_links/set = 65
 ```
 
-## Quick Loxone overview
+### 4. Use Loxone export
 
-The web frontend can export Loxone Config templates:
-
-```text
-VIU_VLX2MQTT.xml
-VO_VLX2MQTT.xml
-README_Loxone_Export.txt
-VLX2MQTT_Loxone_Templates.zip
-```
-
-For Loxone visualization, prefer the numeric `*_code` topics:
+Open the plugin web frontend and use **Loxone Config Export**:
 
 ```text
-vlx2mqtt/status_code
-vlx2mqtt/status_detail_code
-vlx2mqtt/status_live_code
-vlx2mqtt/service_status_code
-vlx2mqtt/recovery/state_code
-vlx2mqtt/recovery/reason_code
+VirtualInUdp XML
+VirtualOut XML
+README
+ZIP
 ```
 
-## License
+## Documentation map
 
-[MIT License](LICENSE)
+### Deutsch
+
+- [Hauptdokumentation](de/README.md)
+- [MQTT Topics](de/MQTT_TOPICS.md)
+- [Loxone Config Export](de/LOXONE.md)
+- [Recovery / Power-Cycle](de/RECOVERY.md)
+- [Troubleshooting](de/TROUBLESHOOTING.md)
+
+### English
+
+- [Main documentation](en/README.md)
+- [MQTT topics](en/MQTT_TOPICS.md)
+- [Loxone Config export](en/LOXONE.md)
+- [Recovery / power cycle](en/RECOVERY.md)
+- [Troubleshooting](en/TROUBLESHOOTING.md)
+
+## Important topics
+
+| Topic | Documentation |
+|---|---|
+| MQTT states and commands | [DE](de/MQTT_TOPICS.md) / [EN](en/MQTT_TOPICS.md) |
+| Numeric `*_code` topics | [DE](de/MQTT_TOPICS.md) / [EN](en/MQTT_TOPICS.md) |
+| Loxone XML export | [DE](de/LOXONE.md) / [EN](en/LOXONE.md) |
+| Recovery / power cycle | [DE](de/RECOVERY.md) / [EN](en/RECOVERY.md) |
+| Log rotation, stale status & settings after updates | [DE](de/TROUBLESHOOTING.md) / [EN](en/TROUBLESHOOTING.md) |
+| Log views and LoxBerry log list | [DE](de/README.md#logging) / [EN](en/README.md#logging) |
+| Service and diagnostics | [DE](de/TROUBLESHOOTING.md) / [EN](en/TROUBLESHOOTING.md) |
+
+## Repository structure
+
+```text
+README.md
+LICENSE
+release.md.txt
+plugin.cfg
+release.cfg / prerelease.cfg
+postinstall.sh / postroot.sh / preupgrade.sh / postupgrade.sh
+docs/
+  README.md
+  de/
+  en/
+LoxoneStatusTemplates/
+bin/
+config/
+icons/
+templates/
+webfrontend/
+uninstall/
+```
 
 ---
 
 <p align="center">
-  <img src="icons/icon.svg" alt="VLX2MQTT logo small" width="42"><br>
-  <strong>VLX2MQTT</strong><br>
-  MQTT · LoxBerry · VELUX KLF200
+  <img src="../icons/icon.svg" alt="VLX2MQTT logo small" width="42"><br>
+  <strong>VLX2MQTT Documentation</strong><br>
+  MQTT · LoxBerry · VELUX KLF200 · Loxone
 </p>
