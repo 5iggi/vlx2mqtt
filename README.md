@@ -37,6 +37,7 @@ VLX2MQTT connects a LoxBerry system directly to a VELUX KLF200 / Homecontrol IO 
 - Optional external recovery / power-cycle trigger for unstable KLF connections
 - Numeric `*_code` status topics for Loxone and other visualization systems
 - Loxone Config export for `VIU_VLX2MQTT.xml` and `VO_VLX2MQTT.xml`
+- Optional MQTT TLS and automatic KLF reconnect (also after external power-cycles)
 
 ## Quick MQTT example
 
@@ -76,7 +77,7 @@ vlx2mqtt/recovery/reason_code
 
 ## License
 
-MIT License
+[MIT License](LICENSE)
 
 ---
 

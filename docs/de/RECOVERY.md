@@ -31,6 +31,8 @@ VLX2MQTT kann bei wiederholten KLF-Verbindungsproblemen eine externe Recovery bz
 <root_topic>/recovery/state_code
 ```
 
+Hinweis: Das `powercycle_required`-Paar folgt dem konfigurierten `external_recovery_topic` (Standard `<root_topic>/recovery/powercycle_required`); sein `_code`-Topic ist dasselbe Topic mit `_code`-Suffix. Die übrigen Recovery-Topics liegen immer unter `<root_topic>/recovery/`.
+
 ## Power-Cycle Anforderung
 
 ```text
@@ -66,6 +68,10 @@ Wenn der Schwellwert erreicht ist, aber `external_recovery_cooldown` noch aktiv 
 
 Nach Ablauf des Cooldowns wird automatisch `powercycle_required=true` und `powercycle_required_code=1` gesetzt, wenn die KLF weiterhin nicht verbunden ist.
 
+## Nach einer angeforderten Power-Cycle
+
+Nach Ablauf der Grace-Zeit (`external_recovery_grace`) geht VLX2MQTT nicht davon aus, dass die alte Verbindung den Power-Cycle überlebt hat: Die KLF-Session wird abgebaut und automatisch neu verbunden (inkl. neuem Laden der Node-Liste). Derselbe interne Reconnect erfolgt, wenn der Fehlerschwellwert bei deaktivierter externer Recovery erreicht wird — nur die Power-Cycle-Anforderung selbst entfällt dann.
+
 ## Runtime-Recovery
 
 VLX2MQTT erkennt Recovery-Probleme auf zwei Wegen:
@@ -81,7 +87,11 @@ runtime_recovery_rain_weight = 1
 external_recovery_threshold = 4
 ```
 
-Ein fehlgeschlagener Fahr-/Positionsbefehl zählt standardmäßig `+2`, eine fehlgeschlagene Regen-/Limitation-Abfrage nach Retry `+1`.
+Ein fehlgeschlagener Fahr-/Positionsbefehl zählt standardmäßig `+2`, eine fehlgeschlagene Regen-/Limitation-Abfrage nach Retry `+1`. Authentifizierungsfehler (`klf_auth_failed`, z. B. ein falsches KLF-Passwort) zählen bewusst nicht mit: Ein Power-Cycle kann Zugangsdaten nicht reparieren — stattdessen die Konfiguration korrigieren.
+
+## Präventive Recovery
+
+Mit `preventive_recovery_hours > 0` (und `external_recovery_enabled = true`) fordert VLX2MQTT in diesem Intervall einen präventiven externen Power-Cycle an — aber nur, solange die KLF verbunden ist und kein Gerät fährt. Der veröffentlichte Grund ist `preventive_interval` (Code `10`); `preventive_recovery` bleibt als kompatibler Alias mit demselben Code erhalten. Nach Ablauf der Grace-Zeit verbindet der Daemon wie oben beschrieben neu, auch wenn die externe Automatisierung das Gateway gar nicht wirklich neu gestartet hat.
 
 ## Rain-Poll während Recovery
 

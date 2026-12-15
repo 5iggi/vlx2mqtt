@@ -7,12 +7,14 @@ vlx2mqtt.py
 import configparser
 import concurrent.futures
 import asyncio
+import inspect
 import json
 import logging
 import os
 import re
 import signal
 import sys
+import threading
 import time
 from datetime import datetime, timezone
 from logging.handlers import WatchedFileHandler
@@ -31,7 +33,11 @@ except Exception:
 # pyvlx payload patch
 # ============================================================
 
+PYVLX_PATCH_FAILED = False
+
+
 def apply_pyvlx_patch():
+    global PYVLX_PATCH_FAILED
     try:
         from pyvlx.api.frames.frame_command_send import FrameCommandSendRequest
 
@@ -67,6 +73,10 @@ def apply_pyvlx_patch():
             ret += bytes([0, 0, 0])
             ret += bytes(30)
             ret += bytes([len(self.node_ids)])
+            if len(self.node_ids) > 20:
+                raise ValueError(
+                    f"pyvlx patch: {len(self.node_ids)} node_ids exceed frame capacity (max 20)"
+                )
             ret += bytes(self.node_ids)
             ret += bytes(20 - len(self.node_ids))
             ret += bytes([0])
@@ -81,7 +91,10 @@ def apply_pyvlx_patch():
         FrameCommandSendRequest.get_payload = patched_get_payload
         logging.ok("Applied pyvlx payload patch")
     except Exception:
-        logging.exception("Failed to apply pyvlx patch")
+        PYVLX_PATCH_FAILED = True
+        logging.exception(
+            "Failed to apply pyvlx patch - bridge continues with upstream payload builder (degraded)"
+        )
 
 
 
@@ -95,6 +108,11 @@ DEFAULT_CFG = {
     "mqtt_port": 1883,
     "mqtt_user": "loxberry",
     "mqtt_pw": "",
+    "mqtt_tls": False,
+    "mqtt_tls_cafile": "",
+    "mqtt_tls_certfile": "",
+    "mqtt_tls_keyfile": "",
+    "mqtt_tls_insecure": False,
     "root_topic": "vlx2mqtt",
     "initial_delay": 2.5,
     "connect_timeout": 30.0,
@@ -102,6 +120,8 @@ DEFAULT_CFG = {
     "backoff_max": 30.0,
     "verbose": False,
     "logfile": "/opt/loxberry/log/plugins/vlx2mqtt/vlx2mqtt.log",
+    "log_max_bytes": 5 * 1024 * 1024,
+    "log_backup_count": 5,
     "external_recovery_enabled": False,
     "external_recovery_threshold": 4,
     "runtime_recovery_command_weight": 2,
@@ -114,6 +134,7 @@ DEFAULT_CFG = {
     "rain_poll_interval": 300,
     "rain_read_timeout": 15.0,
     "rain_skip_during_recovery": True,
+    "klf_reconnect_stale_seconds": 3600,
     "publish_rain_raw_limit": False,
     "event_monitor_interval": 60,
     "event_stale_warn_seconds": 900,
@@ -137,11 +158,49 @@ def _cfg_bool(value, default=False):
     return str(value).strip().lower() in ("1", "true", "yes", "on")
 
 
+def _valid_topic_name(value):
+    """Return value if it is a safe literal MQTT topic name, else None."""
+    txt = str(value or "").strip().strip("/")
+    if not txt or len(txt) > 200:
+        return None
+    if not re.fullmatch(r"[A-Za-z0-9_\-]+(/[A-Za-z0-9_\-]+)*", txt):
+        return None
+    return txt
+
+
+def _cfg_int(sec, key, default):
+    try:
+        return int(sec.getint(key, fallback=default))
+    except Exception as exc:
+        print(f"WARNING: invalid integer for {key} ({exc}), using default {default!r}", file=sys.stderr)
+        return default
+
+
+def _cfg_float(sec, key, default):
+    try:
+        return float(sec.getfloat(key, fallback=default))
+    except Exception as exc:
+        print(f"WARNING: invalid number for {key} ({exc}), using default {default!r}", file=sys.stderr)
+        return default
+
+
+def _cfg_str(sec, key, default):
+    try:
+        return sec.get(key, fallback=default)
+    except Exception:
+        return default
+
+
 def load_cfg_file(path: str) -> dict:
     cfg = DEFAULT_CFG.copy()
 
-    parser = configparser.ConfigParser()
-    read_files = parser.read(path, encoding="utf-8")
+    # interpolation=None is essential: passwords may legitimately contain '%'.
+    parser = configparser.ConfigParser(interpolation=None)
+    try:
+        read_files = parser.read(path, encoding="utf-8")
+    except Exception as exc:
+        print(f"WARNING: config file unreadable ({exc}): {path}", file=sys.stderr)
+        return cfg
 
     if not read_files:
         print(f"WARNING: config file not found or unreadable: {path}", file=sys.stderr)
@@ -150,65 +209,101 @@ def load_cfg_file(path: str) -> dict:
     section = "vlx2mqtt" if parser.has_section("vlx2mqtt") else "DEFAULT"
     sec = parser[section]
 
-    cfg["klf_host"] = sec.get("klf_host", fallback=cfg["klf_host"])
-    cfg["klf_pw"] = sec.get("klf_pw", fallback=cfg["klf_pw"])
-    cfg["mqtt_host"] = sec.get("mqtt_host", fallback=cfg["mqtt_host"])
-    cfg["mqtt_port"] = sec.getint("mqtt_port", fallback=cfg["mqtt_port"])
-    cfg["mqtt_user"] = sec.get("mqtt_user", fallback=cfg["mqtt_user"])
-    cfg["mqtt_pw"] = sec.get("mqtt_pw", fallback=cfg["mqtt_pw"])
-    cfg["root_topic"] = sec.get("root_topic", fallback=cfg["root_topic"]).strip().strip("/")
-    cfg["initial_delay"] = sec.getfloat("initial_delay", fallback=cfg["initial_delay"])
-    cfg["connect_timeout"] = sec.getfloat("connect_timeout", fallback=cfg["connect_timeout"])
-    cfg["moving_timeout"] = sec.getfloat("moving_timeout", fallback=cfg["moving_timeout"])
-    cfg["backoff_max"] = sec.getfloat("backoff_max", fallback=cfg["backoff_max"])
+    cfg["klf_host"] = _cfg_str(sec, "klf_host", cfg["klf_host"])
+    cfg["klf_pw"] = _cfg_str(sec, "klf_pw", cfg["klf_pw"])
+    cfg["mqtt_host"] = _cfg_str(sec, "mqtt_host", cfg["mqtt_host"])
+    cfg["mqtt_port"] = _cfg_int(sec, "mqtt_port", cfg["mqtt_port"])
+    if not (1 <= cfg["mqtt_port"] <= 65535):
+        print(f"WARNING: mqtt_port {cfg['mqtt_port']} out of range, using {DEFAULT_CFG['mqtt_port']}", file=sys.stderr)
+        cfg["mqtt_port"] = DEFAULT_CFG["mqtt_port"]
+    cfg["mqtt_user"] = _cfg_str(sec, "mqtt_user", cfg["mqtt_user"])
+    cfg["mqtt_pw"] = _cfg_str(sec, "mqtt_pw", cfg["mqtt_pw"])
+    cfg["mqtt_tls"] = _cfg_bool(_cfg_str(sec, "mqtt_tls", str(cfg["mqtt_tls"])), default=cfg["mqtt_tls"])
+    cfg["mqtt_tls_cafile"] = _cfg_str(sec, "mqtt_tls_cafile", cfg["mqtt_tls_cafile"]).strip()
+    cfg["mqtt_tls_certfile"] = _cfg_str(sec, "mqtt_tls_certfile", cfg["mqtt_tls_certfile"]).strip()
+    cfg["mqtt_tls_keyfile"] = _cfg_str(sec, "mqtt_tls_keyfile", cfg["mqtt_tls_keyfile"]).strip()
+    cfg["mqtt_tls_insecure"] = _cfg_bool(_cfg_str(sec, "mqtt_tls_insecure", str(cfg["mqtt_tls_insecure"])), default=cfg["mqtt_tls_insecure"])
+    _root = _valid_topic_name(_cfg_str(sec, "root_topic", cfg["root_topic"]))
+    if _root is None:
+        print("WARNING: invalid root_topic, using default 'vlx2mqtt'", file=sys.stderr)
+        _root = DEFAULT_CFG["root_topic"]
+    cfg["root_topic"] = _root
+    cfg["initial_delay"] = _cfg_float(sec, "initial_delay", cfg["initial_delay"])
+    cfg["connect_timeout"] = _cfg_float(sec, "connect_timeout", cfg["connect_timeout"])
+    cfg["moving_timeout"] = _cfg_float(sec, "moving_timeout", cfg["moving_timeout"])
+    cfg["backoff_max"] = _cfg_float(sec, "backoff_max", cfg["backoff_max"])
+    for _k in ("connect_timeout", "moving_timeout", "backoff_max"):
+        if cfg[_k] <= 0:
+            print(f"WARNING: {_k}={cfg[_k]} must be > 0, using default {DEFAULT_CFG[_k]}", file=sys.stderr)
+            cfg[_k] = DEFAULT_CFG[_k]
+    if cfg["initial_delay"] < 0:
+        cfg["initial_delay"] = DEFAULT_CFG["initial_delay"]
     cfg["verbose"] = _cfg_bool(
-        sec.get("verbose", fallback=str(cfg["verbose"])),
+        _cfg_str(sec, "verbose", str(cfg["verbose"])),
         default=cfg["verbose"],
     )
-    cfg["logfile"] = sec.get("logfile", fallback=cfg["logfile"])
+    cfg["logfile"] = _cfg_str(sec, "logfile", cfg["logfile"])
+    cfg["log_max_bytes"] = _cfg_int(sec, "log_max_bytes", cfg["log_max_bytes"])
+    if cfg["log_max_bytes"] < 102400:
+        print("WARNING: log_max_bytes too small, using default", file=sys.stderr)
+        cfg["log_max_bytes"] = DEFAULT_CFG["log_max_bytes"]
+    cfg["log_backup_count"] = _cfg_int(sec, "log_backup_count", cfg["log_backup_count"])
+    if cfg["log_backup_count"] < 0 or cfg["log_backup_count"] > 20:
+        print("WARNING: log_backup_count out of range (0..20), using default", file=sys.stderr)
+        cfg["log_backup_count"] = DEFAULT_CFG["log_backup_count"]
     cfg["external_recovery_enabled"] = _cfg_bool(
-        sec.get("external_recovery_enabled", fallback=str(cfg["external_recovery_enabled"])),
+        _cfg_str(sec, "external_recovery_enabled", str(cfg["external_recovery_enabled"])),
         default=cfg["external_recovery_enabled"],
     )
-    cfg["external_recovery_threshold"] = sec.getint(
-        "external_recovery_threshold", fallback=cfg["external_recovery_threshold"]
-    )
-    cfg["runtime_recovery_command_weight"] = sec.getint(
-        "runtime_recovery_command_weight", fallback=cfg["runtime_recovery_command_weight"]
-    )
-    cfg["runtime_recovery_rain_weight"] = sec.getint(
-        "runtime_recovery_rain_weight", fallback=cfg["runtime_recovery_rain_weight"]
-    )
-    cfg["external_recovery_cooldown"] = sec.getfloat(
-        "external_recovery_cooldown", fallback=cfg["external_recovery_cooldown"]
-    )
-    cfg["external_recovery_grace"] = sec.getfloat(
-        "external_recovery_grace", fallback=cfg["external_recovery_grace"]
-    )
-    cfg["external_recovery_topic"] = sec.get(
-        "external_recovery_topic", fallback=cfg["external_recovery_topic"]
-    )
-    cfg["preventive_recovery_hours"] = sec.getfloat(
-        "preventive_recovery_hours", fallback=cfg["preventive_recovery_hours"]
-    )
-    cfg["topic_identifier"] = sec.get(
-        "topic_identifier", fallback=cfg["topic_identifier"]
-    ).strip().lower()
+    cfg["external_recovery_threshold"] = _cfg_int(sec, "external_recovery_threshold", cfg["external_recovery_threshold"])
+    if cfg["external_recovery_threshold"] < 1:
+        cfg["external_recovery_threshold"] = DEFAULT_CFG["external_recovery_threshold"]
+    cfg["runtime_recovery_command_weight"] = _cfg_int(sec, "runtime_recovery_command_weight", cfg["runtime_recovery_command_weight"])
+    if cfg["runtime_recovery_command_weight"] < 1:
+        cfg["runtime_recovery_command_weight"] = DEFAULT_CFG["runtime_recovery_command_weight"]
+    cfg["runtime_recovery_rain_weight"] = _cfg_int(sec, "runtime_recovery_rain_weight", cfg["runtime_recovery_rain_weight"])
+    if cfg["runtime_recovery_rain_weight"] < 1:
+        cfg["runtime_recovery_rain_weight"] = DEFAULT_CFG["runtime_recovery_rain_weight"]
+    cfg["external_recovery_cooldown"] = _cfg_float(sec, "external_recovery_cooldown", cfg["external_recovery_cooldown"])
+    if cfg["external_recovery_cooldown"] < 0:
+        cfg["external_recovery_cooldown"] = DEFAULT_CFG["external_recovery_cooldown"]
+    cfg["external_recovery_grace"] = _cfg_float(sec, "external_recovery_grace", cfg["external_recovery_grace"])
+    if cfg["external_recovery_grace"] < 0:
+        cfg["external_recovery_grace"] = DEFAULT_CFG["external_recovery_grace"]
+    _ext_topic = _valid_topic_name(_cfg_str(sec, "external_recovery_topic", cfg["external_recovery_topic"]))
+    if _ext_topic is None:
+        print("WARNING: invalid external_recovery_topic, deriving it from root_topic", file=sys.stderr)
+        _ext_topic = f"{cfg['root_topic']}/recovery/powercycle_required"
+    cfg["external_recovery_topic"] = _ext_topic
+    cfg["preventive_recovery_hours"] = _cfg_float(sec, "preventive_recovery_hours", cfg["preventive_recovery_hours"])
+    if cfg["preventive_recovery_hours"] < 0:
+        cfg["preventive_recovery_hours"] = DEFAULT_CFG["preventive_recovery_hours"]
+    cfg["topic_identifier"] = _cfg_str(sec, "topic_identifier", cfg["topic_identifier"]).strip().lower()
     if cfg["topic_identifier"] not in ("name", "node_id"):
         cfg["topic_identifier"] = DEFAULT_CFG["topic_identifier"]
-    cfg["rain_poll_interval"] = sec.getint(
-        "rain_poll_interval", fallback=cfg["rain_poll_interval"]
+    cfg["rain_poll_interval"] = _cfg_int(sec, "rain_poll_interval", cfg["rain_poll_interval"])
+    if cfg["rain_poll_interval"] < 1:
+        cfg["rain_poll_interval"] = DEFAULT_CFG["rain_poll_interval"]
+    cfg["rain_read_timeout"] = _cfg_float(sec, "rain_read_timeout", cfg["rain_read_timeout"])
+    if cfg["rain_read_timeout"] <= 0:
+        cfg["rain_read_timeout"] = DEFAULT_CFG["rain_read_timeout"]
+    cfg["rain_skip_during_recovery"] = _cfg_bool(
+        _cfg_str(sec, "rain_skip_during_recovery", str(cfg["rain_skip_during_recovery"])),
+        default=cfg["rain_skip_during_recovery"],
     )
     cfg["publish_rain_raw_limit"] = _cfg_bool(
-        sec.get("publish_rain_raw_limit", fallback=str(cfg["publish_rain_raw_limit"])),
+        _cfg_str(sec, "publish_rain_raw_limit", str(cfg["publish_rain_raw_limit"])),
         default=cfg["publish_rain_raw_limit"],
     )
-    cfg["event_monitor_interval"] = sec.getint(
-        "event_monitor_interval", fallback=cfg["event_monitor_interval"]
-    )
-    cfg["event_stale_warn_seconds"] = sec.getint(
-        "event_stale_warn_seconds", fallback=cfg["event_stale_warn_seconds"]
-    )
+    cfg["event_monitor_interval"] = _cfg_int(sec, "event_monitor_interval", cfg["event_monitor_interval"])
+    if cfg["event_monitor_interval"] < 1:
+        cfg["event_monitor_interval"] = DEFAULT_CFG["event_monitor_interval"]
+    cfg["event_stale_warn_seconds"] = _cfg_int(sec, "event_stale_warn_seconds", cfg["event_stale_warn_seconds"])
+    if cfg["event_stale_warn_seconds"] < 0:
+        cfg["event_stale_warn_seconds"] = DEFAULT_CFG["event_stale_warn_seconds"]
+    cfg["klf_reconnect_stale_seconds"] = _cfg_int(sec, "klf_reconnect_stale_seconds", cfg["klf_reconnect_stale_seconds"])
+    if cfg["klf_reconnect_stale_seconds"] < 0:
+        cfg["klf_reconnect_stale_seconds"] = DEFAULT_CFG["klf_reconnect_stale_seconds"]
 
     return cfg
 
@@ -231,11 +326,7 @@ def normalize_from_device(raw: Any) -> Optional[int]:
     except Exception:
         return None
 
-    # Known ghost raw value -> suppress
-    if v == 124:
-        return None
-
-    # Velux often delivers 0..200
+    # Velux often delivers 0..200 (raw 124 is a genuine 62% - must not be suppressed)
     if v > 100:
         v = int(v / 2)
 
@@ -288,6 +379,34 @@ def parse_target(node, st: dict) -> Optional[int]:
     return target
 
 
+def _raw_int(value) -> Optional[int]:
+    try:
+        return int(float(str(value).replace("%", "").strip()))
+    except Exception:
+        return None
+
+
+def _is_initial_unknown_position(node, st: dict) -> bool:
+    """Raw 124 (=62%) before any real position was seen is the KLF initial
+    unknown sentinel: right after load_nodes() every node reports 124, the
+    real position follows with the first status frames. Once a genuine
+    position was seen, 124 is a real 62% and must be accepted."""
+    # Per-session gate: _register_node_callbacks resets session_position_seen
+    # on every (re)connect, so the sentinel is suppressed again after an
+    # in-process KLF reconnect until a real position arrives this session.
+    if st.get("session_position_seen"):
+        return False
+    raw = _raw_int(getattr(getattr(node, "position", None), "position_percent", None))
+    return raw == 124
+
+
+def _is_initial_unknown_target(node, st: dict) -> bool:
+    if st.get("session_position_seen"):
+        return False
+    raw = _raw_int(getattr(getattr(node, "target", None), "position_percent", None))
+    return raw == 124
+
+
 def parse_position(node) -> Optional[int]:
     try:
         raw = getattr(node.position, "position_percent", None)
@@ -310,49 +429,6 @@ def get_state(node) -> str:
         return str(st).upper() if st is not None else ""
     except Exception:
         return ""
-
-def parse_state_code(node) -> Optional[int]:
-    """
-    Read numeric KLF state (e.g. 2/3/4/5) from the node.
-    """
-    candidates = [
-        getattr(node, "last_frame_state", None),
-        getattr(node, "state", None),
-    ]
-
-    for cand in candidates:
-        if cand is None:
-            continue
-
-        try:
-            if isinstance(cand, (int, float)):
-                return int(cand)
-        except Exception:
-            pass
-
-        try:
-            txt = str(cand).strip()
-        except Exception:
-            continue
-
-        if not txt:
-            continue
-
-        if txt.isdigit():
-            try:
-                return int(txt)
-            except Exception:
-                pass
-
-        m = re.search(r"(?<!\d)(\d+)(?!\d)", txt)
-        if m:
-            try:
-                return int(m.group(1))
-            except Exception:
-                pass
-
-    return None
-
 
 def parse_remaining_time(node) -> Optional[int]:
     """
@@ -412,13 +488,8 @@ def should_be_moving(st: dict, pos: Optional[int], target: Optional[int], run_st
     if cmd_ts:
         recent_cmd = (time.time() - cmd_ts) < 20.0
 
-    if state_u in ("2", "3", "4"):
-        return True
-
-    if state_u == "5":
-        return False
-
-    active = any(k in rs for k in (
+    # "INACTIVE" contains "ACTIVE" - exclude it explicitly.
+    active = "INACTIVE" not in rs and any(k in rs for k in (
         "EXECUTION_ACTIVE",
         "EXECUTING",
         "RUNNING",
@@ -451,17 +522,23 @@ def should_be_moving(st: dict, pos: Optional[int], target: Optional[int], run_st
 
         return True
 
+    if state_u in ("2", "3", "4"):
+        return True
+
+    if state_u == "5":
+        return False
+
     if active:
         return True
 
-    if pos is not None and target is not None:
-        if abs(pos - target) <= 1:
-            return False
-        return True
+    if pos is not None and target is not None and abs(pos - target) <= 1:
+        return False
 
     if completed:
         return False
 
+    # A stale/last target alone does not prove movement; require a recent
+    # bridge-issued command (manual moves report ACTIVE run_status instead).
     if recent_cmd and target is not None and pos is not None and abs(pos - target) > 1:
         return True
 
@@ -492,10 +569,60 @@ def get_node_state_key(node) -> str:
     return f"name:{getattr(node, 'name', '')}"
 
 
+def _topic_id_map() -> dict:
+    """Map node-state-key -> topic identifier, resolving sanitized-name collisions.
+
+    Nodes whose sanitized name is empty or collides with another node fall
+    back to their numeric node_id, so commands can never silently address
+    the wrong physical device.
+    """
+    try:
+        nodes = [n for n in getattr(pyvlx, "nodes", []) if isinstance(n, OpeningDevice)]
+    except Exception:
+        nodes = []
+
+    sig = tuple((getattr(n, "node_id", None), str(getattr(n, "name", "") or "")) for n in nodes)
+    cache = _TOPIC_ID_MAP_CACHE
+    if cache.get("sig") == sig:
+        return cache.get("map", {})
+
+    sanitized = {}
+    counts = {}
+    for n in nodes:
+        s = sanitize_topic_part(getattr(n, "name", "") or "")
+        sanitized[get_node_state_key(n)] = s
+        if s:
+            counts[s] = counts.get(s, 0) + 1
+
+    result = {}
+    mode_node_id = get_topic_identifier_mode() == "node_id"
+    for n in nodes:
+        key = get_node_state_key(n)
+        nid = getattr(n, "node_id", None)
+        s = sanitized.get(key, "")
+        if mode_node_id:
+            result[key] = str(nid) if nid is not None else (s or "unknown")
+        elif s and counts.get(s, 0) == 1:
+            result[key] = s
+        elif nid is not None:
+            result[key] = str(nid)
+        else:
+            result[key] = s or "unknown"
+
+    cache["sig"] = sig
+    cache["map"] = result
+    return result
+
+
 def get_node_topic_id(node) -> str:
     """
     Identifier: node.name / node.node_id
     """
+    key = get_node_state_key(node)
+    topic_map = _topic_id_map()
+    if key in topic_map:
+        return topic_map[key]
+
     if get_topic_identifier_mode() == "node_id":
         node_id = getattr(node, "node_id", None)
         if node_id is not None:
@@ -503,7 +630,9 @@ def get_node_topic_id(node) -> str:
 
     name = getattr(node, "name", None)
     if name:
-        return sanitize_topic_part(name)
+        s = sanitize_topic_part(name)
+        if s:
+            return s
 
     node_id = getattr(node, "node_id", None)
     if node_id is not None:
@@ -516,14 +645,17 @@ def build_node_topic(node, suffix: str) -> str:
     return f"{CFG['root_topic']}/{get_node_topic_id(node)}/{suffix}"
 
 
-def node_matches_identifier(node, identifier: str) -> bool:
+def node_matches_identifier(node, identifier: str, exact_only: bool = False) -> bool:
     """
     Check whether a received identifier matches this node.
     """
     ident = str(identifier).strip()
-    mode = get_topic_identifier_mode()
+    if ident == get_node_topic_id(node):
+        return True
+    if exact_only:
+        return False
 
-    if mode == "node_id":
+    if get_topic_identifier_mode() == "node_id":
         node_id = getattr(node, "node_id", None)
         return node_id is not None and ident == str(node_id)
 
@@ -539,9 +671,13 @@ def node_matches_identifier(node, identifier: str) -> bool:
 
 
 def find_node_by_identifier(identifier: str):
-    for node in getattr(pyvlx, "nodes", []):
-        if not isinstance(node, OpeningDevice):
-            continue
+    nodes = [n for n in getattr(pyvlx, "nodes", []) if isinstance(n, OpeningDevice)]
+    # Pass 1: exact (collision-resolved) topic id wins.
+    for node in nodes:
+        if node_matches_identifier(node, identifier, exact_only=True):
+            return node
+    # Pass 2: legacy identifiers (sanitized name / numeric node_id).
+    for node in nodes:
         if node_matches_identifier(node, identifier):
             return node
     return None
@@ -717,22 +853,7 @@ async def read_rain_state(node) -> tuple[Optional[bool], Optional[int]]:
             result = await asyncio.wait_for(_read_once(), timeout=rain_timeout)
             note_klf_runtime_success(f"rain_state:{node_name}")
             return result
-        except PyVLXException as exc:
-            last_exc = exc
-            if _is_known_klf_runtime_error(exc):
-                if attempt < len(retry_delays):
-                    logging.warning(
-                        "read_rain_state transient KLF failure for %s (attempt %s/%s, timeout=%.0fs) - retrying: %s",
-                        node_name, attempt, len(retry_delays), rain_timeout, _compact_exception_text(exc),
-                    )
-                    continue
-                logging.warning("read_rain_state failed for %s after retry: %s", node_name, _compact_exception_text(exc))
-                note_klf_runtime_failure(exc, f"rain_state:{node_name}")
-                return None, None
-            _log_known_klf_runtime_failure("read_rain_state failed for %s", node_name, exc=exc)
-            note_klf_runtime_failure(exc, f"rain_state:{node_name}")
-            return None, None
-        except Exception as exc:
+        except Exception as exc:  # PyVLXException included - single handler
             last_exc = exc
             if _is_known_klf_runtime_error(exc):
                 if attempt < len(retry_delays):
@@ -759,6 +880,126 @@ async def read_rain_state(node) -> tuple[Optional[bool], Optional[int]]:
 # Logging
 # ============================================================
 
+def _update_config_backup():
+    """Keep a last-known-good copy of the live config next to the log file.
+
+    The log directory survives plugin file replacement during updates, so
+    postinstall/postupgrade can restore settings from here even if the
+    config directory was wiped or the pre/postupgrade hooks did not run.
+    Placeholder configs (fresh-install defaults) never overwrite a real
+    backup.
+    """
+    try:
+        klf_pw = str(CFG.get("klf_pw") or "")
+        mqtt_pw = str(CFG.get("mqtt_pw") or "")
+        # Never let a placeholder config overwrite a real backup. An empty
+        # MQTT password (anonymous broker) is fine - the KLF password and
+        # all other settings are still worth preserving.
+        if not klf_pw or klf_pw == "KLF_WiFi_PASSWORT":
+            return
+        if mqtt_pw == "MQTT_PASSWORT":
+            return
+        if not os.path.isfile(CFG_PATH):
+            return
+        # Canonical plugin log dir (where postinstall/postupgrade look),
+        # even if a custom logfile subpath is configured.
+        _plugin_log_dir = "/opt/loxberry/log/plugins/vlx2mqtt"
+        _log_dir = os.path.dirname(LOGFILE)
+        if _log_dir == _plugin_log_dir or _log_dir.startswith(_plugin_log_dir + os.sep):
+            backup_dir = os.path.join(_plugin_log_dir, ".config-backup")
+        else:
+            backup_dir = os.path.join(_log_dir, ".config-backup")
+        os.makedirs(backup_dir, exist_ok=True)
+        try:
+            os.chmod(backup_dir, 0o700)
+        except Exception:
+            pass
+        dest = os.path.join(backup_dir, "vlx2mqtt.cfg")
+        with open(CFG_PATH, "rb") as fh:
+            data = fh.read()
+        if os.path.isfile(dest):
+            with open(dest, "rb") as fh:
+                if fh.read() == data:
+                    return
+        tmp = dest + ".tmp"
+        with open(tmp, "wb") as fh:
+            fh.write(data)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, dest)
+    except Exception:
+        logging.warning("could not update config backup", exc_info=True)
+
+
+class WatchedRotatingFileHandler(WatchedFileHandler):
+    """File handler combining external-rotation safety with size rotation.
+
+    - Like WatchedFileHandler, it reopens the log file when it is renamed /
+      deleted externally (LoxBerry log cleanup or logrotate), so log lines
+      never vanish into an unlinked inode.
+    - Like RotatingFileHandler, it renames the full file to <name>.1 (and
+      shifts older backups) once maxBytes is reached, bounding disk usage
+      while keeping the recent history on disk next to the main log file.
+    """
+
+    def __init__(self, filename, maxBytes=0, backupCount=0, encoding=None, delay=False):
+        self.maxBytes = int(maxBytes or 0)
+        self.backupCount = int(backupCount or 0)
+        super().__init__(filename, mode="a", encoding=encoding, delay=delay)
+
+    def _rotate_files(self):
+        base = self.baseFilename
+        try:
+            if self.backupCount >= 1:
+                for i in range(self.backupCount - 1, 0, -1):
+                    src = f"{base}.{i}"
+                    dst = f"{base}.{i + 1}"
+                    if os.path.exists(src):
+                        os.replace(src, dst)
+                if os.path.exists(base):
+                    os.replace(base, f"{base}.1")
+            elif os.path.exists(base):
+                os.remove(base)
+        except OSError:
+            try:
+                logging.getLogger(__name__).warning("log rotation failed for %s", base, exc_info=True)
+            except Exception:
+                pass
+
+    def emit(self, record):
+        try:
+            if self.stream is not None and self.maxBytes > 0:
+                try:
+                    st_stream = os.fstat(self.stream.fileno())
+                    st_path = os.stat(self.baseFilename)
+                    same_file = st_stream.st_ino == st_path.st_ino
+                except Exception:
+                    same_file = False
+                # Only rotate our own current file; if the path now points
+                # elsewhere, WatchedFileHandler.emit() below reopens it.
+                if same_file and st_stream.st_size >= self.maxBytes:
+                    try:
+                        self.flush()
+                    except Exception:
+                        pass
+                    try:
+                        self.stream.close()
+                    except Exception:
+                        pass
+                    self.stream = None
+                    self._statres = None
+                    self._rotate_files()
+            super().emit(record)
+            # Keep the parent's dev/ino cache in sync with the (possibly just
+            # rotated/reopened) file, so the next record does not trigger a
+            # spurious reopen. No-op on Python versions without _statstream.
+            try:
+                self._statstream()
+            except Exception:
+                pass
+        except Exception:
+            self.handleError(record)
+
+
 def setup_logging() -> None:
     loglevel = logging.DEBUG if CFG.get("verbose", False) else logging.INFO
 
@@ -769,12 +1010,22 @@ def setup_logging() -> None:
     except Exception:
         pass
 
-    handler = WatchedFileHandler(
-        LOGFILE,
-        mode="a",
-        encoding="utf-8",
-        delay=False,
-    )
+    try:
+        os.umask(0o027)
+    except Exception:
+        pass
+
+    try:
+        handler = WatchedRotatingFileHandler(
+            LOGFILE,
+            maxBytes=int(CFG.get("log_max_bytes", 5 * 1024 * 1024) or 0),
+            backupCount=int(CFG.get("log_backup_count", 5) or 0),
+            encoding="utf-8",
+            delay=False,
+        )
+    except Exception as exc:
+        print(f"WARNING: cannot open log file {LOGFILE} ({exc}), logging to stderr", file=sys.stderr)
+        handler = logging.StreamHandler(sys.stderr)
     handler.setFormatter(logging.Formatter(LOGFORMAT))
     handler.setLevel(loglevel)
 
@@ -813,6 +1064,24 @@ def setup_logging() -> None:
 
         lib_logger.propagate = True
 
+    if CFG.get("mqtt_pw") and not _cfg_bool(CFG.get("mqtt_tls", False), False):
+        _host = str(CFG.get("mqtt_host", ""))
+        if _host not in ("127.0.0.1", "localhost", "::1"):
+            logging.warning(
+                "MQTT password is transmitted in cleartext (mqtt_tls not enabled, broker %s) - "
+                "enable mqtt_tls or use a local broker",
+                _host,
+            )
+    _update_config_backup()
+    if not os.path.exists(CFG_PATH):
+        logging.warning(
+            "Config file NOT FOUND: %s - running with built-in defaults (settings may have been lost during an update; a backup copy is kept next to the log file)",
+            CFG_PATH,
+        )
+    logging.info(
+        "KLF host: %s, MQTT broker: %s:%s, root_topic: %s",
+        CFG.get("klf_host"), CFG.get("mqtt_host"), CFG.get("mqtt_port"), CFG.get("root_topic"),
+    )
     logging.info("Using config file: %s", CFG_PATH)
     logging.info("Verbose logging: %s", "on" if CFG.get("verbose", False) else "off")
     logging.info(
@@ -860,13 +1129,50 @@ RECOVERY_WAITING_REASON = None
 RECOVERY_WAITING_UNTIL = None
 MAIN_LOOP = None
 LAST_PUBLISHED = {}
+STATE_LOCK = threading.RLock()
+MQTT_LOCK = threading.RLock()
+RECONNECT_EVENT = None
+LAST_PUBLISH_INFO = None
+LAST_LOGGED_STATUS_DETAIL = None
+_TOPIC_ID_MAP_CACHE = {"sig": None, "map": {}}
 
 # ============================================================
 # MQTT
 # ============================================================
-mqttc = mqtt.Client(client_id=f"vlx2mqtt_{os.getpid()}", clean_session=False)
+def _one_line(value: Any, limit: int = 200) -> str:
+    """Single-line, length-capped text for logs/topics (log-injection safe)."""
+    txt = " ".join(str(value if value is not None else "").splitlines())
+    return txt[:limit]
+
+
+def _create_mqtt_client():
+    client_id = f"vlx2mqtt_{os.getpid()}"
+    try:
+        return mqtt.Client(
+            client_id=client_id,
+            callback_api_version=mqtt.CallbackAPIVersion.VERSION2,
+            clean_session=True,
+        )
+    except Exception:
+        return mqtt.Client(client_id=client_id, clean_session=True)
+
+
+mqttc = _create_mqtt_client()
 if CFG["mqtt_user"]:
     mqttc.username_pw_set(CFG["mqtt_user"], CFG["mqtt_pw"])
+
+if _cfg_bool(CFG.get("mqtt_tls", False), False):
+    try:
+        mqttc.tls_set(
+            ca_certs=CFG.get("mqtt_tls_cafile") or None,
+            certfile=CFG.get("mqtt_tls_certfile") or None,
+            keyfile=CFG.get("mqtt_tls_keyfile") or None,
+        )
+        if _cfg_bool(CFG.get("mqtt_tls_insecure", False), False):
+            mqttc.tls_insecure_set(True)
+    except Exception:
+        logging.exception("Failed to configure MQTT TLS - refusing to fall back to plaintext")
+        raise
 
 mqttc.will_set(
     f"{CFG['root_topic']}/service_status",
@@ -877,15 +1183,50 @@ mqttc.will_set(
 
 
 def mqtt_publish(topic: str, payload: Any, qos: int = 1, retain: bool = True):
-    global PUBLISH_QUEUE, mqtt_connected
+    global PUBLISH_QUEUE, mqtt_connected, LAST_PUBLISH_INFO
     payload_str = "" if payload is None else str(payload)
 
-    try:
-        if mqtt_connected:
-            mqttc.publish(topic, payload_str, qos=qos, retain=retain)
-            if CFG.get("verbose", False):
-                logging.debug("mqtt_publish sent topic=%s payload=%s", topic, payload_str)
-        else:
+    with MQTT_LOCK:
+        try:
+            if mqtt_connected:
+                info = mqttc.publish(topic, payload_str, qos=qos, retain=retain)
+                LAST_PUBLISH_INFO = info
+                if getattr(info, "rc", 0):
+                    # paho accepted the call but did NOT send (e.g. connection
+                    # lost concurrently): queue for the reconnect flush. The
+                    # dedup record by publish_if_changed is then correct -
+                    # the queued copy guarantees eventual delivery, unlike a
+                    # silently dropped publish (stale retained value).
+                    if retain:
+                        PUBLISH_QUEUE = [item for item in PUBLISH_QUEUE if item[0] != topic]
+                    if len(PUBLISH_QUEUE) > 200:
+                        PUBLISH_QUEUE.pop(0)
+                    PUBLISH_QUEUE.append((topic, payload_str, qos, retain))
+                    if CFG.get("verbose", False):
+                        logging.debug("mqtt_publish rc=%s - queued topic=%s", getattr(info, "rc", "?"), topic)
+                    return True
+                if CFG.get("verbose", False):
+                    logging.debug("mqtt_publish sent topic=%s payload=%s", topic, payload_str)
+                return True
+            else:
+                if retain:
+                    PUBLISH_QUEUE = [item for item in PUBLISH_QUEUE if item[0] != topic]
+
+                if len(PUBLISH_QUEUE) > 200:
+                    PUBLISH_QUEUE.pop(0)
+
+                PUBLISH_QUEUE.append((topic, payload_str, qos, retain))
+
+                if CFG.get("verbose", False):
+                    logging.debug(
+                        "mqtt_publish queued topic=%s payload=%s queue_len=%d",
+                        topic, payload_str, len(PUBLISH_QUEUE)
+                    )
+                return True
+
+        except Exception:
+            logging.exception("mqtt_publish failed")
+
             if retain:
                 PUBLISH_QUEUE = [item for item in PUBLISH_QUEUE if item[0] != topic]
 
@@ -893,23 +1234,7 @@ def mqtt_publish(topic: str, payload: Any, qos: int = 1, retain: bool = True):
                 PUBLISH_QUEUE.pop(0)
 
             PUBLISH_QUEUE.append((topic, payload_str, qos, retain))
-
-            if CFG.get("verbose", False):
-                logging.debug(
-                    "mqtt_publish queued topic=%s payload=%s queue_len=%d",
-                    topic, payload_str, len(PUBLISH_QUEUE)
-                )
-
-    except Exception:
-        logging.exception("mqtt_publish failed")
-
-        if retain:
-            PUBLISH_QUEUE = [item for item in PUBLISH_QUEUE if item[0] != topic]
-
-        if len(PUBLISH_QUEUE) > 200:
-            PUBLISH_QUEUE.pop(0)
-
-        PUBLISH_QUEUE.append((topic, payload_str, qos, retain))
+            return True
 
 
 def classify_klf_error(exc: Exception) -> tuple[str, str]:
@@ -976,13 +1301,16 @@ def classify_klf_error(exc: Exception) -> tuple[str, str]:
 
 
 def mqtt_publish_if_changed(topic: str, payload: Any, qos: int = 1, retain: bool = True):
-    """Published only when a value changes."""
-    global LAST_PUBLISHED
+    """Publish only when a value changes. The dedup entry is recorded only
+    after the publish has been accepted, so lost publishes are retried."""
     payload_str = "" if payload is None else str(payload)
-    if LAST_PUBLISHED.get(topic) == payload_str:
-        return
-    LAST_PUBLISHED[topic] = payload_str
-    mqtt_publish(topic, payload_str, qos=qos, retain=retain)
+    with MQTT_LOCK:
+        if LAST_PUBLISHED.get(topic) == payload_str:
+            return True
+        ok = mqtt_publish(topic, payload_str, qos=qos, retain=retain)
+        if ok:
+            LAST_PUBLISHED[topic] = payload_str
+        return ok
 
 
 def compute_status_detail() -> str:
@@ -997,7 +1325,7 @@ def compute_overall_status() -> str:
     Simple Loxone status: ok / error
     """
     if SERVICE_STATE == "stopped":
-        return "ok"
+        return "stopped"
 
     if SERVICE_STATE == "running" and KLF_STATE == "klf_connected":
         return "ok"
@@ -1067,6 +1395,8 @@ def submit_coro_from_thread(coro, description: str = ""):
             return f"{label} command ok: CLOSE"
         if cmd == "STOP":
             return f"{label} command ok: STOP"
+        # SET_POSITION intentionally omitted: safe_set_position() already
+        # logs its own success/failure (and returns False instead of raising).
 
         return None
 
@@ -1100,126 +1430,13 @@ def submit_coro_from_thread(coro, description: str = ""):
     return future
 
 
-def publish_service_status():
-    """Publish Python service state."""
-    try:
-        mqtt_publish_if_changed(
-            f"{CFG['root_topic']}/service_status",
-            SERVICE_STATE,
-            qos=1,
-            retain=True,
-        )
-
-        detail_payload = "" if SERVICE_DETAIL is None else str(SERVICE_DETAIL)
-        mqtt_publish_if_changed(
-            f"{CFG['root_topic']}/service_detail",
-            detail_payload,
-            qos=1,
-            retain=True,
-        )
-    except Exception:
-        logging.exception("publish_service_status failed")
+# NOTE: an earlier duplicate set of publish_* functions was removed here;
+# the live (code-aware) versions are defined further below.
 
 
-def publish_bridge_status():
-    """
-    Published:
-      - status         -> ok / error (for Loxone)
-      - status_detail  -> stable detailed status
-      - status_live    -> current KLF live status (including klf_connecting)
-      - error_text     -> last readable error message
-      - health         -> detailed JSON
-    """
-    try:
-        overall_status = compute_overall_status()
-        detail_status = compute_status_detail()
-        live_status = KLF_STATE
+# (duplicate publish_bridge_status removed - live version below)
 
-        error_text = ""
-        if LAST_KLF_ERROR:
-            error_text = str(LAST_KLF_ERROR)
-        elif SERVICE_DETAIL:
-            error_text = str(SERVICE_DETAIL)
-
-        mqtt_publish_if_changed(
-            f"{CFG['root_topic']}/status",
-            overall_status,
-            qos=1,
-            retain=True,
-        )
-
-        mqtt_publish_if_changed(
-            f"{CFG['root_topic']}/status_detail",
-            detail_status,
-            qos=1,
-            retain=True,
-        )
-
-        mqtt_publish_if_changed(
-            f"{CFG['root_topic']}/status_live",
-            live_status,
-            qos=1,
-            retain=True,
-        )
-
-        mqtt_publish_if_changed(
-            f"{CFG['root_topic']}/error_text",
-            error_text,
-            qos=1,
-            retain=True,
-        )
-
-        payload = json.dumps({
-            "bridge": "running",
-            "service": SERVICE_STATE,
-            "service_detail": SERVICE_DETAIL,
-            "status": overall_status,
-            "status_detail": detail_status,
-            "status_live": live_status,
-            "klf": KLF_STATE,
-            "mqtt": "connected" if mqtt_connected else "disconnected",
-            "nodes": len(getattr(pyvlx, "nodes", [])) if pyvlx else 0,
-            "last_klf_ok_ts": LAST_KLF_OK_TS,
-            "last_klf_error": LAST_KLF_ERROR,
-            "reconnect_in": KLF_RECONNECT_IN,
-            "ts": datetime.now(timezone.utc).isoformat(),
-        })
-        mqtt_publish(f"{CFG['root_topic']}/health", payload, qos=1, retain=True)
-
-    except Exception:
-        logging.exception("publish_bridge_status failed")
-
-def publish_recovery_status():
-    """
-    Publishes the status for an external recovery (e.g., Loxone + smart plug).
-    """
-    try:
-        mqtt_publish_if_changed(
-            CFG["external_recovery_topic"],
-            "true" if RECOVERY_REQUESTED else "false",
-            qos=1,
-            retain=True,
-        )
-        mqtt_publish_if_changed(
-            f"{CFG['root_topic']}/recovery/reason",
-            "none" if RECOVERY_REASON is None else str(RECOVERY_REASON),
-            qos=1,
-            retain=True,
-        )
-        mqtt_publish_if_changed(
-            f"{CFG['root_topic']}/recovery/failure_count",
-            KLF_REFUSED_COUNT,
-            qos=1,
-            retain=True,
-        )
-        mqtt_publish_if_changed(
-            f"{CFG['root_topic']}/recovery/state",
-            "requested" if RECOVERY_REQUESTED else ("waiting" if RECOVERY_WAITING else "idle"),
-            qos=1,
-            retain=True,
-        )
-    except Exception:
-        logging.exception("publish_recovery_status failed")
+# (duplicate publish_recovery_status removed - live version below)
 
 
 
@@ -1250,12 +1467,14 @@ SERVICE_STATUS_CODE_MAP = {
     "running": 1,
     "starting": 2,
     "stopped": 0,
+    "stopping": 0,
     "lost": 0,
     "error": 0,
     "unknown": 99,
     "service_running": 1,
     "service_starting": 2,
     "service_stopped": 0,
+    "service_stopping": 0,
     "service_lost": 0,
     "service_error": 0,
 }
@@ -1314,11 +1533,23 @@ def publish_service_status():
 
 def publish_bridge_status():
     """Publish bridge status including numeric *_code topics."""
+    global LAST_LOGGED_STATUS_DETAIL
     try:
         overall_status = compute_overall_status()
         detail_status = compute_status_detail()
         live_status = KLF_STATE
         detail_map = {**KLF_STATUS_CODE_MAP, **SERVICE_STATUS_CODE_MAP}
+
+        # Log status transitions once (also the first status after startup),
+        # so connection state changes are traceable in the log file.
+        with MQTT_LOCK:
+            _prev_logged_detail = LAST_LOGGED_STATUS_DETAIL
+            LAST_LOGGED_STATUS_DETAIL = detail_status
+        if _prev_logged_detail != detail_status:
+            logging.info(
+                "status changed: detail=%s live=%s service=%s mqtt_connected=%s",
+                detail_status, live_status, SERVICE_STATE, mqtt_connected,
+            )
 
         mqtt_publish_state_with_code(
             f"{CFG['root_topic']}/status",
@@ -1341,9 +1572,9 @@ def publish_bridge_status():
 
         error_text = ""
         if LAST_KLF_ERROR:
-            error_text = str(LAST_KLF_ERROR)
+            error_text = _one_line(LAST_KLF_ERROR)
         elif SERVICE_DETAIL:
-            error_text = str(SERVICE_DETAIL)
+            error_text = _one_line(SERVICE_DETAIL)
         mqtt_publish_if_changed(
             f"{CFG['root_topic']}/error_text",
             error_text,
@@ -1376,6 +1607,8 @@ def publish_bridge_status():
             ),
             "recovery_powercycle_required_code": 1 if RECOVERY_REQUESTED else 0,
             "failure_count": KLF_REFUSED_COUNT,
+            "pyvlx_patch_failed": PYVLX_PATCH_FAILED,
+            "ts": datetime.now(timezone.utc).isoformat(),
         }
         mqtt_publish_if_changed(
             f"{CFG['root_topic']}/health",
@@ -1406,8 +1639,10 @@ def publish_recovery_status():
             qos=1,
             retain=True,
         )
+        _rec_topic = str(CFG["external_recovery_topic"])
+        _rec_code_topic = _rec_topic if _rec_topic.endswith("_code") else f"{_rec_topic}_code"
         mqtt_publish_if_changed(
-            f"{CFG['root_topic']}/recovery/powercycle_required_code",
+            _rec_code_topic,
             1 if RECOVERY_REQUESTED else 0,
             qos=1,
             retain=True,
@@ -1439,10 +1674,14 @@ def publish_node_metadata():
     Publishes the name <-> node_id mapping as retained topics for debugging.
     """
     try:
-        for node in getattr(pyvlx, "nodes", []):
-            if not isinstance(node, OpeningDevice):
-                continue
+        _all_nodes = [n for n in getattr(pyvlx, "nodes", []) if isinstance(n, OpeningDevice)]
+        _name_counts = {}
+        for _n in _all_nodes:
+            _sn = sanitize_topic_part(getattr(_n, "name", "") or "")
+            if _sn:
+                _name_counts[_sn] = _name_counts.get(_sn, 0) + 1
 
+        for node in _all_nodes:
             node_id = getattr(node, "node_id", None)
             node_name = getattr(node, "name", "")
 
@@ -1463,12 +1702,20 @@ def publish_node_metadata():
                 retain=True,
             )
 
-            mqtt_publish_if_changed(
-                f"{CFG['root_topic']}/name_map/{sanitize_topic_part(node_name)}",
-                node_id,
-                qos=1,
-                retain=True,
-            )
+            _sname = sanitize_topic_part(node_name)
+            if _sname and _name_counts.get(_sname, 0) == 1:
+                mqtt_publish_if_changed(
+                    f"{CFG['root_topic']}/name_map/{_sname}",
+                    node_id,
+                    qos=1,
+                    retain=True,
+                )
+            elif _sname:
+                logging.warning(
+                    "publish_node_metadata: sanitized name %s is ambiguous (%d nodes) - name_map entry suppressed, topic id falls back to node_id",
+                    _sname,
+                    _name_counts.get(_sname, 0),
+                )
 
     except Exception:
         logging.exception("publish_node_metadata failed")
@@ -1530,6 +1777,16 @@ def clear_external_recovery(clear_reason: str = ""):
     publish_recovery_status()
     publish_service_status()
     publish_bridge_status()
+
+
+def request_klf_reconnect(reason: str = ""):
+    """Ask the main session supervisor to rebuild the KLF connection."""
+    ev = RECONNECT_EVENT
+    if ev is None:
+        return
+    if not ev.is_set():
+        logging.warning("KLF reconnect requested: %s", reason or "unspecified")
+        ev.set()
 
 
 def note_klf_runtime_success(context: str = ""):
@@ -1606,12 +1863,22 @@ def set_external_recovery_waiting(reason: str, remaining_s: float, context: str 
 def note_klf_runtime_failure(exc: Exception, context: str = "runtime"):
     global LAST_KLF_ERROR, KLF_STATE, KLF_REFUSED_COUNT, SERVICE_STATE, SERVICE_DETAIL
     klf_state, err_text = classify_klf_error(exc)
-    if klf_state not in KLF_RECOVERY_TRIGGER_STATES:
-        klf_state = "klf_unreachable"
+    # Keep klf_auth_failed (wrong password) etc. as-is: a power-cycle cannot
+    # fix credentials, and such states must not count toward recovery.
     KLF_STATE = klf_state
     LAST_KLF_ERROR = err_text
     SERVICE_STATE = "running"
     SERVICE_DETAIL = f"KLF runtime failure: {context}"
+
+    if klf_state not in KLF_RECOVERY_TRIGGER_STATES:
+        logging.warning(
+            "KLF runtime failure not counted toward recovery: context=%s state=%s error=%s",
+            context, klf_state, err_text,
+        )
+        publish_recovery_status()
+        publish_service_status()
+        publish_bridge_status()
+        return
 
     if RECOVERY_REQUESTED or RECOVERY_WAITING:
         if CFG.get("verbose", False):
@@ -1632,6 +1899,7 @@ def note_klf_runtime_failure(exc: Exception, context: str = "runtime"):
     if KLF_REFUSED_COUNT >= recovery_threshold:
         if not recovery_enabled:
             logging.warning("Recovery threshold reached but external recovery is disabled: count=%d threshold=%d last=%s topic=%s context=%s", KLF_REFUSED_COUNT, recovery_threshold, klf_state, CFG["external_recovery_topic"], context)
+            request_klf_reconnect(klf_state)
         elif cooldown_remaining > 0:
             set_external_recovery_waiting(klf_state, cooldown_remaining, context)
         else:
@@ -1649,12 +1917,23 @@ def any_node_moving() -> bool:
     return False
 
 
-def mqtt_on_connect(client, userdata, flags, rc, properties=None):
+def mqtt_on_connect(client, userdata, flags, rc, *args, **kwargs):
+    # paho v1 passes rc as int, v2 (VERSION2) as ReasonCode object.
+    # IMPORTANT: every callback must accept the exact arity paho calls it
+    # with - a TypeError inside a callback kills the paho network loop
+    # thread, after which publish() still returns rc=0 but nothing reaches
+    # the broker anymore (stale retained status forever).
     global mqtt_connected
-    mqtt_connected = (rc == 0)
+    rc_value = getattr(rc, "value", rc)
 
-    if mqtt_connected:
-        logging.ok("MQTT connected rc=%s", rc)
+    if rc_value != 0:
+        mqtt_connected = False
+        logging.warning("MQTT connect failed rc=%s", rc)
+        return
+
+    logging.ok("MQTT connected rc=%s", rc)
+
+    with MQTT_LOCK:
         try:
             sub_topic = f"{CFG['root_topic']}/+/set"
             client.subscribe(sub_topic)
@@ -1662,10 +1941,18 @@ def mqtt_on_connect(client, userdata, flags, rc, properties=None):
         except Exception:
             logging.exception("subscribe failed")
 
+        # Flush the offline queue BEFORE marking connected, so newer direct
+        # publishes can never overtake still-queued older retained values.
         while PUBLISH_QUEUE:
             topic, payload, qos, retain = PUBLISH_QUEUE.pop(0)
             try:
-                client.publish(topic, payload, qos=qos, retain=retain)
+                _info = client.publish(topic, payload, qos=qos, retain=retain)
+                if getattr(_info, "rc", 0):
+                    # Not sent despite no exception: put it back at the head
+                    # of the queue instead of silently dropping it.
+                    PUBLISH_QUEUE.insert(0, (topic, payload, qos, retain))
+                    logging.warning("publish queue flush rc=%s - requeued topic=%s", getattr(_info, "rc", "?"), topic)
+                    break
                 if CFG.get("verbose", False):
                     logging.debug("mqtt_publish flushed topic=%s payload=%s", topic, payload)
             except Exception:
@@ -1673,20 +1960,34 @@ def mqtt_on_connect(client, userdata, flags, rc, properties=None):
                 PUBLISH_QUEUE.insert(0, (topic, payload, qos, retain))
                 break
 
-        publish_service_status()
-        publish_bridge_status()
-        publish_recovery_status()
-    else:
-        logging.warning("MQTT connect failed rc=%s", rc)
+        mqtt_connected = True
+
+    # Force republication of retained status topics on (re)connect: the
+    # dedup memory may claim values the broker never received (lost publish
+    # while disconnected), which would leave e.g. a stale "klf_connecting"
+    # retained on the broker forever.
+    with MQTT_LOCK:
+        LAST_PUBLISHED.clear()
+
+    publish_service_status()
+    publish_bridge_status()
+    publish_recovery_status()
 
 
-def mqtt_on_disconnect(client, userdata, rc, properties=None):
+def mqtt_on_disconnect(client, userdata, *args, **kwargs):
+    # v1: (client, userdata, rc); v2: (client, userdata, flags, reason_code, properties)
     global mqtt_connected
     mqtt_connected = False
-    logging.warning("MQTT disconnected rc=%s", rc)
+    logging.warning("MQTT disconnected args=%s", args[:2])
 
 
 def mqtt_on_message(client, userdata, msg):
+    # Serialize shared NODE_STATE against the asyncio loop thread.
+    with STATE_LOCK:
+        _mqtt_on_message_locked(client, userdata, msg)
+
+
+def _mqtt_on_message_locked(client, userdata, msg):
     try:
         payload = msg.payload.decode().strip()
     except Exception:
@@ -1701,7 +2002,7 @@ def mqtt_on_message(client, userdata, msg):
     if not topic.endswith("/set"):
         return
 
-    logging.info("MQTT set received topic=%s payload=%s", topic, payload)
+    logging.info("MQTT set received topic=%s payload=%s", _one_line(topic), _one_line(payload))
     
     rel = topic[len(root) + 1:]
     parts = rel.split("/")
@@ -1831,14 +2132,24 @@ def mqtt_on_message(client, userdata, msg):
 
         else:
             try:
-                pos = int(float(payload))
+                _pos_f = float(payload)
             except Exception:
                 logging.warning(
                     "Unsupported command payload '%s' for topic %s",
-                    payload,
-                    topic,
+                    _one_line(payload),
+                    _one_line(topic),
                 )
                 return
+
+            # Validate BEFORE any optimistic state change: only integers 0..100.
+            if abs(_pos_f - round(_pos_f)) > 1e-9 or _pos_f < 0 or _pos_f > 100:
+                logging.warning(
+                    "Invalid numeric command '%s' for topic %s (expected integer 0..100) - ignored",
+                    _one_line(payload),
+                    _one_line(topic),
+                )
+                return
+            pos = int(round(_pos_f))
 
             st["command_ts"] = time.time()
             st["pending_target"] = pos
@@ -1869,10 +2180,14 @@ def mqtt_on_message(client, userdata, msg):
             )
 
     except Exception:
-        logging.exception("mqtt_on_message failed for topic=%s payload=%s", topic, payload)
+        logging.exception("mqtt_on_message failed for topic=%s payload=%s", _one_line(topic), _one_line(payload))
 
 
-def mqtt_on_publish(client, userdata, mid):
+def mqtt_on_publish(client, userdata, mid, *args, **kwargs):
+    # v2 calls with (client, userdata, mid, reason_code, properties) - the
+    # *args are essential: with only (client, userdata, mid) paho raises
+    # TypeError in this callback and its loop thread dies on the first
+    # PUBACK, after which no publish reaches the broker anymore.
     if CFG.get("verbose", False):
         logging.debug("mqtt_on_publish mid=%s", mid)
 
@@ -1899,10 +2214,20 @@ async def _call_optional_method(obj, method_name: str, *args, timeout: float = 3
     if not callable(method):
         return False
     try:
+        # Decide by signature binding (not by catching TypeError from the
+        # method body, which would double-invoke side effects).
+        call_args, call_kwargs = args, kwargs
         try:
-            result = method(*args, **kwargs)
+            inspect.signature(method).bind(*args, **kwargs)
         except TypeError:
-            result = method()
+            try:
+                inspect.signature(method).bind()
+                call_args, call_kwargs = (), {}
+            except Exception:
+                return False
+        except ValueError:
+            pass  # no signature available - fall through with original args
+        result = method(*call_args, **call_kwargs)
         await _await_if_needed(result, timeout=timeout)
         return True
     except Exception:
@@ -2262,6 +2587,11 @@ async def publish_initial_snapshot():
             st["topic_id"] = get_node_topic_id(node)
 
             pos = parse_position(node)
+            if pos is not None and _is_initial_unknown_position(node, st):
+                pos = None
+            elif pos is not None:
+                st["ever_position_seen"] = True
+                st["session_position_seen"] = True
             if pos is not None:
                 st["last_published_pos"] = pos
                 st["last_pos"] = pos
@@ -2279,6 +2609,8 @@ async def publish_initial_snapshot():
                 topic_id = st.get("topic_id") or getattr(node, "name", "") or stkey
                 if pos is not None:
                     logging.info("startup %s position: %s", topic_id, pos)
+                    st["last_logged_pos"] = pos
+                    st["last_pos_log_ts"] = time.time()
                 logging.info(
                     "startup %s moving: %s",
                     topic_id,
@@ -2297,7 +2629,35 @@ async def publish_health_task():
 
     while True:
         try:
+            # Full republication once a minute: clearing the dedup memory
+            # makes publish_bridge_status resend every status/code/health
+            # topic, so no retained status can stay stale for long.
+            with MQTT_LOCK:
+                LAST_PUBLISHED.clear()
             publish_bridge_status()
+            # Self-healing retained status: forcibly republish the two topics
+            # the UI/Loxone rely on, so a single lost publish cannot leave a
+            # stale retained status (e.g. klf_connecting) behind forever.
+            _root = CFG['root_topic']
+            mqtt_publish(f"{_root}/status_live", KLF_STATE, qos=1, retain=True)
+            with MQTT_LOCK:
+                LAST_PUBLISHED[f"{_root}/status_live"] = str(KLF_STATE)
+            mqtt_publish(f"{_root}/service_status", SERVICE_STATE, qos=1, retain=True)
+            with MQTT_LOCK:
+                LAST_PUBLISHED[f"{_root}/service_status"] = str(SERVICE_STATE)
+            # Numeric twins for Loxone consumers (same-value forced republish).
+            _live_code = state_code(KLF_STATE, KLF_STATUS_CODE_MAP, 99)
+            mqtt_publish(f"{_root}/status_live_code", _live_code, qos=1, retain=True)
+            with MQTT_LOCK:
+                LAST_PUBLISHED[f"{_root}/status_live_code"] = str(_live_code)
+            _svc_code = state_code(SERVICE_STATE, SERVICE_STATUS_CODE_MAP, 99)
+            mqtt_publish(f"{_root}/service_status_code", _svc_code, qos=1, retain=True)
+            with MQTT_LOCK:
+                LAST_PUBLISHED[f"{_root}/service_status_code"] = str(_svc_code)
+            _overall_code = state_code(compute_overall_status(), STATUS_CODE_MAP, 0)
+            mqtt_publish(f"{_root}/status_code", _overall_code, qos=1, retain=True)
+            with MQTT_LOCK:
+                LAST_PUBLISHED[f"{_root}/status_code"] = str(_overall_code)
         except Exception:
             logging.exception("publish_health_task error")
         await asyncio.sleep(60)
@@ -2312,17 +2672,21 @@ async def moving_watchdog():
                 if not st.get("moving"):
                     continue
 
-                cmd_ts = st.get("command_ts")
-                if not cmd_ts:
+                # Also clear nodes moved without a bridge command (manual/external):
+                # fall back to last update / first-seen-moving timestamps.
+                ref_ts = st.get("command_ts") or st.get("last_update_ts") or st.get("moving_since")
+                if not ref_ts:
+                    st["moving_since"] = now
                     continue
 
-                if now - cmd_ts > CFG["moving_timeout"]:
+                if now - ref_ts > CFG["moving_timeout"]:
                     st["moving"] = False
                     st["pending_target"] = None
                     st["stop_in_progress"] = False
                     st["stop_request_pos"] = None
                     st["stop_position_changed"] = False
                     st["command_ts"] = None
+                    st["moving_since"] = None
 
                     node_label = st.get("topic_id") or st.get("node_name") or stkey
 
@@ -2415,7 +2779,30 @@ async def finalize_stop_after_delay(node, stkey: str, delay: float = 1.5, confir
 # ============================================================
 # Node-Update-Handler
 # ============================================================
+def _should_log_position_change(st: dict, pos: Optional[int], is_terminal: bool) -> bool:
+    """Throttle intermediate position logs: terminal positions always,
+    otherwise at most every 5% travelled or every 30 seconds per node."""
+    if pos is None:
+        return False
+    if is_terminal:
+        return True
+    last_logged = st.get("last_logged_pos")
+    if last_logged is None:
+        return True
+    if abs(pos - last_logged) >= 5:
+        return True
+    last_ts = st.get("last_pos_log_ts") or 0.0
+    return (time.time() - last_ts) >= 30.0
+
+
 async def on_node_update(node):
+    # Serialize shared NODE_STATE against the MQTT thread. The handler body
+    # contains no awaits, so holding the lock here never blocks the loop.
+    with STATE_LOCK:
+        await _on_node_update_locked(node)
+
+
+async def _on_node_update_locked(node):
     try:
         stkey = get_node_state_key(node)
         st = NODE_STATE.setdefault(stkey, {})
@@ -2426,6 +2813,15 @@ async def on_node_update(node):
 
         pos = parse_position(node)
         target = parse_target(node, st)
+        _unknown_pos = _is_initial_unknown_position(node, st)
+        _unknown_tgt = _is_initial_unknown_target(node, st)
+        if pos is not None and _unknown_pos:
+            pos = None
+        elif pos is not None:
+            st["ever_position_seen"] = True
+            st["session_position_seen"] = True
+        if target is not None and _unknown_tgt:
+            target = None
         run_status = get_run_status(node)
         state_str = get_state(node)
         remaining_time = parse_remaining_time(node)
@@ -2506,7 +2902,7 @@ async def on_node_update(node):
         if cmd_ts:
             recent_cmd = (time.time() - cmd_ts) < 20.0
 
-        no_active_run = not any(k in rs_upper for k in (
+        no_active_run = "INACTIVE" in rs_upper or not any(k in rs_upper for k in (
             "EXECUTION_ACTIVE",
             "EXECUTING",
             "RUNNING",
@@ -2607,6 +3003,10 @@ async def on_node_update(node):
 
         else:
             st["moving"] = moving
+            if moving and not prev_moving:
+                st["moving_since"] = time.time()
+            elif not moving:
+                st["moving_since"] = None
 
 # Publish moving only on change
         if prev_moving != st["moving"]:
@@ -2645,16 +3045,26 @@ async def on_node_update(node):
                         pos,
                     )
 
-        if (
-            not CFG.get("verbose", False)
-            and position_changed
-            and pos is not None
-            and (stop_finished or reached_target or explicit_done or not st["moving"])
-        ):
-            if target is not None:
-                logging.info("%s position: %s (target=%s)", node_label, pos, target)
+        if position_changed and pos is not None:
+            _is_terminal_pos = bool(
+                stop_finished or reached_target or explicit_done or not st["moving"]
+            )
+            if not CFG.get("verbose", False):
+                # Log every terminal position, intermediate positions throttled
+                # (>=5% travelled or >=30s since last log) so travels remain
+                # traceable without flooding the log / SD card.
+                if _should_log_position_change(st, pos, _is_terminal_pos):
+                    logging.info(
+                        "%s position: %s (target=%s moving=%s)",
+                        node_label, pos, target, st["moving"],
+                    )
+                    st["last_logged_pos"] = pos
+                    st["last_pos_log_ts"] = time.time()
             else:
-                logging.info("%s position: %s", node_label, pos)
+                logging.debug(
+                    "%s position: %s (target=%s moving=%s)",
+                    node_label, pos, target, st["moving"],
+                )
 
     except Exception:
         logging.exception("on_node_update")
@@ -2774,7 +3184,14 @@ async def event_stale_monitor_task():
                         threshold,
                     )
                     warned = True
-            else:
+
+            reconnect_stale = float(CFG.get("klf_reconnect_stale_seconds", 3600) or 0)
+            if reconnect_stale > 0 and age >= max(threshold, reconnect_stale):
+                # Connected but silent for very long: rebuild the session
+                # instead of publishing stale state forever.
+                request_klf_reconnect(f"no KLF node update for {age:.0f}s")
+                warned = True
+            elif age < threshold:
                 warned = False
 
         except asyncio.CancelledError:
@@ -2801,8 +3218,11 @@ async def recovery_clear_monitor_task():
             if time.time() < WAIT_UNTIL_AFTER_RECOVERY:
                 continue
 
-            if SERVICE_STATE == "running" and KLF_STATE == "klf_connected":
-                clear_external_recovery("grace elapsed and KLF connected")
+            if SERVICE_STATE == "running":
+                # Grace elapsed: after a power-cycle (or preventive cycle) the
+                # old KLF connection cannot be trusted - rebuild the session.
+                # connect_pyvlx() clears the recovery state on success.
+                request_klf_reconnect(f"external recovery grace elapsed (reason={RECOVERY_REASON})")
 
         except asyncio.CancelledError:
             return
@@ -2882,19 +3302,173 @@ async def preventive_recovery_task():
             logging.exception("preventive_recovery_task error")
 
 
+def _register_node_callbacks():
+    """Register update callbacks on the current pyvlx instance."""
+    for node in pyvlx.nodes:
+        if not isinstance(node, OpeningDevice):
+            continue
+
+        stkey = get_node_state_key(node)
+        st = NODE_STATE.setdefault(stkey, {
+            "node_name": getattr(node, "name", ""),
+            "node_id": getattr(node, "node_id", None),
+            "topic_id": get_node_topic_id(node),
+            "last_pos": None,
+            "last_target": None,
+            "pending_target": None,
+            "moving": False,
+            "command_ts": None,
+            "last_run_status": None,
+            "last_published_pos": None,
+            "last_update_ts": 0.0,
+            "stop_in_progress": False,
+        })
+
+        st["node_name"] = getattr(node, "name", "")
+        st["node_id"] = getattr(node, "node_id", None)
+        st["topic_id"] = get_node_topic_id(node)
+        # New KLF session: the raw-124 initial sentinel must be suppressed
+        # again until a real position arrives in this session.
+        st["session_position_seen"] = False
+
+        async def _node_cb(_received, _node=node):
+            # pyvlx does `await device_updated_cb(node)` - the callback MUST
+            # be a coroutine function. Returning None (e.g. from
+            # run_coroutine_threadsafe) raises TypeError in pyvlx on every
+            # frame and floods the log with task exceptions.
+            await on_node_update(_node)
+
+        try:
+            node.register_device_updated_cb(_node_cb)
+        except Exception:
+            logging.exception(
+                "register_device_updated_cb failed for %s",
+                getattr(node, "name", ""),
+            )
+
+        logging.debug(
+            "watching node: name=%s node_id=%s topic_id=%s class=%s node_type=%s supports_rain=%s",
+            getattr(node, "name", ""),
+            getattr(node, "node_id", None),
+            get_node_topic_id(node),
+            type(node).__name__,
+            node_type_name_for_log(node),
+            node_may_support_rain(node),
+        )
+
+
+def _prune_removed_nodes():
+    """Clear retained topics/state for nodes that no longer exist (reconnect)."""
+    try:
+        current_keys = {
+            get_node_state_key(n)
+            for n in getattr(pyvlx, "nodes", [])
+            if isinstance(n, OpeningDevice)
+        }
+    except Exception:
+        return
+
+    with STATE_LOCK:
+        for stkey in list(NODE_STATE.keys()):
+            if stkey in current_keys:
+                continue
+            st = NODE_STATE.pop(stkey, {})
+            topic_id = st.get("topic_id") or (str(st.get("node_id")) if st.get("node_id") is not None else None)
+            if topic_id:
+                for suffix in ("position", "moving", "rain", "rain_code"):
+                    t = f"{CFG['root_topic']}/{topic_id}/{suffix}"
+                    mqtt_publish(t, "", qos=1, retain=True)
+                    LAST_PUBLISHED.pop(t, None)
+            _sname = sanitize_topic_part(st.get("node_name", "") or "")
+            if _sname:
+                t = f"{CFG['root_topic']}/name_map/{_sname}"
+                mqtt_publish(t, "", qos=1, retain=True)
+                LAST_PUBLISHED.pop(t, None)
+            logging.info("pruned state/retained topics for removed node %s", stkey)
+
+
+def _reset_node_update_timestamps():
+    # A fresh load_nodes()/snapshot counts as fresh KLF state, so the stale
+    # monitor does not immediately trigger another reconnect.
+    now = time.time()
+    with STATE_LOCK:
+        for st in NODE_STATE.values():
+            # Always refresh: load_nodes() just delivered fresh node state.
+            st["last_update_ts"] = now
+
+
+async def _run_klf_session(stop_event: asyncio.Event, reconnect_event: asyncio.Event) -> bool:
+    """Connect, register nodes and run until stop or reconnect is requested.
+
+    Returns True when the session ended and the caller should reconnect.
+    """
+    global pyvlx, KLF_STATE
+
+    ok = await connect_pyvlx(stop_event)
+    if not ok:
+        return False
+
+    _prune_removed_nodes()
+    _register_node_callbacks()
+
+    try:
+        publish_node_metadata()
+    except Exception:
+        logging.exception("publish_node_metadata failed during startup")
+
+    _reset_node_update_timestamps()
+
+    tasks = [
+        asyncio.create_task(publish_initial_snapshot()),
+        asyncio.create_task(publish_health_task()),
+        asyncio.create_task(moving_watchdog()),
+        asyncio.create_task(poll_rain_sensors()),
+        asyncio.create_task(preventive_recovery_task()),
+        asyncio.create_task(recovery_clear_monitor_task()),
+        asyncio.create_task(recovery_waiting_monitor_task()),
+        asyncio.create_task(event_stale_monitor_task()),
+    ]
+
+    try:
+        while not stop_event.is_set() and not reconnect_event.is_set():
+            await asyncio.sleep(0.5)
+    finally:
+        for task in tasks:
+            task.cancel()
+        try:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        except Exception:
+            pass
+
+        # Disconnect pyvlx cleanly without rebooting the gateway
+        try:
+            await cleanup_pyvlx_instance(pyvlx, "session end")
+            pyvlx = None
+        except Exception:
+            logging.debug("pyvlx cleanup at session end failed", exc_info=True)
+
+    if not stop_event.is_set():
+        KLF_STATE = "klf_disconnected"
+        publish_service_status()
+        publish_bridge_status()
+        return True
+    return False
+
+
 # ============================================================
 # Main
 # ============================================================
 async def main():
     global pyvlx
     global SERVICE_STATE, SERVICE_DETAIL, KLF_STATE
-    global MAIN_LOOP
+    global MAIN_LOOP, RECONNECT_EVENT
 
     SERVICE_STATE = "starting"
     SERVICE_DETAIL = "initializing"
 
-    tasks = []
     stop_event = asyncio.Event()
+    reconnect_event = asyncio.Event()
+    RECONNECT_EVENT = reconnect_event
     loop = asyncio.get_running_loop()
     MAIN_LOOP = loop
 
@@ -2926,80 +3500,18 @@ async def main():
         SERVICE_STATE = "running"
         SERVICE_DETAIL = "connecting to KLF"
 
-        ok = await connect_pyvlx(stop_event)
-        if not ok:
-            logging.info("Stopping before KLF connection completed")
-            return
-
-        SERVICE_STATE = "running"
-        SERVICE_DETAIL = None
-        publish_service_status()
-        clear_external_recovery()
-
-        # prepare / monitoring nodes
-        for node in pyvlx.nodes:
-            if not isinstance(node, OpeningDevice):
-                continue
-
-            stkey = get_node_state_key(node)
-            st = NODE_STATE.setdefault(stkey, {
-                "node_name": getattr(node, "name", ""),
-                "node_id": getattr(node, "node_id", None),
-                "topic_id": get_node_topic_id(node),
-                "last_pos": None,
-                "last_target": None,
-                "pending_target": None,
-                "moving": False,
-                "command_ts": None,
-                "last_run_status": None,
-                "last_published_pos": None,
-                "last_update_ts": 0.0,
-                "stop_in_progress": False,
-            })
-
-            st["node_name"] = getattr(node, "name", "")
-            st["node_id"] = getattr(node, "node_id", None)
-            st["topic_id"] = get_node_topic_id(node)
-
-            try:
-                node.register_device_updated_cb(
-                    lambda _n, _node=node: asyncio.create_task(on_node_update(_node))
-                )
-            except Exception:
-                logging.exception(
-                    "register_device_updated_cb failed for %s",
-                    getattr(node, "name", ""),
-                )
-
-            logging.debug(
-                "watching node: name=%s node_id=%s topic_id=%s class=%s node_type=%s supports_rain=%s",
-                getattr(node, "name", ""),
-                getattr(node, "node_id", None),
-                get_node_topic_id(node),
-                type(node).__name__,
-                node_type_name_for_log(node),
-                node_may_support_rain(node),
-            )
-
-        try:
-            publish_node_metadata()
-        except Exception:
-            logging.exception("publish_node_metadata failed during startup")
-
-        tasks = [
-            asyncio.create_task(publish_initial_snapshot()),
-            asyncio.create_task(publish_health_task()),
-            asyncio.create_task(moving_watchdog()),
-            asyncio.create_task(poll_rain_sensors()),
-            asyncio.create_task(preventive_recovery_task()),
-            asyncio.create_task(recovery_clear_monitor_task()),
-            asyncio.create_task(recovery_waiting_monitor_task()),
-            asyncio.create_task(event_stale_monitor_task()),
-        ]
-
-        # Main loop: wait until stop is requested
+        # Session supervisor: (re)connect whenever the KLF session ends
+        # (reconnect requested via recovery/stale/failure paths).
         while not stop_event.is_set():
-            await asyncio.sleep(0.5)
+            reconnect_event.clear()
+            should_reconnect = await _run_klf_session(stop_event, reconnect_event)
+            if stop_event.is_set() or not should_reconnect:
+                break
+            logging.warning("KLF session ended - reconnecting")
+            SERVICE_STATE = "running"
+            SERVICE_DETAIL = "reconnecting to KLF"
+            publish_service_status()
+            publish_bridge_status()
 
         logging.info("shutdown requested")
 
@@ -3020,21 +3532,8 @@ async def main():
         clear_external_recovery()
 
     finally:
-        for task in tasks:
-            task.cancel()
-        try:
-            if tasks:
-                await asyncio.gather(*tasks, return_exceptions=True)
-        except Exception:
-            pass
-
-        # Disconnect pyvlx cleanly without rebooting the gateway
-        try:
-            await cleanup_pyvlx_instance(pyvlx, "shutdown")
-            pyvlx = None
-        except Exception:
-            logging.debug("pyvlx cleanup during shutdown failed", exc_info=True)
-
+        # Session tasks and the pyvlx instance are cleaned up by
+        # _run_klf_session() when the session ends.
         try:
             KLF_STATE = "stopped"
             SERVICE_STATE = "stopped"
@@ -3042,6 +3541,11 @@ async def main():
             clear_external_recovery()
             publish_service_status()
             publish_bridge_status()
+            if LAST_PUBLISH_INFO is not None:
+                try:
+                    LAST_PUBLISH_INFO.wait_for_publish(timeout=2.0)
+                except Exception:
+                    pass
             await asyncio.sleep(0.2)
         except Exception:
             pass

@@ -53,6 +53,17 @@ This file describes the most important MQTT topics of VLX2MQTT.
 <root_topic>/<node>/rain_raw_limit
 ```
 
+## Node metadata and acknowledgements
+
+```text
+<root_topic>/<node_id>/name              retained
+<root_topic>/<node_id>/node_id           retained
+<root_topic>/name_map/<sanitized_name>   retained, only if the sanitized name is unique
+<root_topic>/<node>/set/ack              on error only, not retained
+```
+
+Error acknowledgements look like `ERROR:<value>`.
+
 ## Control via MQTT
 
 ```text
@@ -72,6 +83,8 @@ vlx2mqtt/Fenster_links/set = STOP
 vlx2mqtt/Fenster_links/set = 65
 ```
 
+Numeric values must be within `0` and `100` without a fractional part (`65.0` counts as `65`). Invalid values are ignored (and logged) without changing the device state.
+
 ## Recovery topics
 
 ```text
@@ -83,6 +96,8 @@ vlx2mqtt/Fenster_links/set = 65
 <root_topic>/recovery/state
 <root_topic>/recovery/state_code
 ```
+
+Note: the `powercycle_required` pair follows the configured `external_recovery_topic` (default shown above); its `_code` topic is the same topic with a `_code` suffix. `reason`, `state` and `failure_count` always live under `<root_topic>/recovery/`.
 
 ## Numeric codes
 
@@ -100,6 +115,7 @@ Belongs to:
 ```text
 ok=1
 error=0
+stopped=0
 ```
 
 ### `status_detail_code`
@@ -120,6 +136,12 @@ klf_connection_refused=5
 klf_auth_failed=6
 klf_error=7
 starting=8
+service_running=1
+service_starting=2
+service_stopped=0
+service_stopping=0
+service_lost=0
+service_error=0
 unknown=99
 ```
 
@@ -157,6 +179,7 @@ Belongs to:
 running=1
 starting=2
 stopped=0
+stopping=0
 lost=0
 error=0
 unknown=99
@@ -246,7 +269,7 @@ unknown=99
 
 ## Health JSON
 
-`<root_topic>/health` contains a JSON summary with status, service state, KLF state, recovery information, status codes and counters.
+`<root_topic>/health` contains a JSON summary with `status`, `status_detail` and `status_live` (each with its `*_code`), `service_state`, `klf_state`, `last_klf_error`, `last_klf_ok_ts`, `klf_reconnect_in`, the recovery fields (`recovery_requested`, `recovery_waiting`, `recovery_reason`, …), `failure_count`, `pyvlx_patch_failed` and `ts` (publish timestamp in UTC). It is republished every minute, so its `ts` also shows how fresh the retained status is.
 
 ---
 

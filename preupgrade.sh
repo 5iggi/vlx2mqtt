@@ -19,14 +19,38 @@ PTEMPPATH=${6:-}        # Full temporary path during installation (if provided)
 
 # Only use variables that are really needed here.
 LBPCONFIG_SAFE=${LBPCONFIG:-/opt/loxberry/config/plugins}
+LBPLOG_SAFE=${LBPLOG:-/opt/loxberry/log/plugins}
 PCONFIG="${LBPCONFIG_SAFE}/${PDIR}"
 
-# Use update-specific temp folder as intended for upgrade handover.
-BACKUPROOT="/tmp/${PTEMPDIR}_upgrade"
-BACKUPCONFIG="${BACKUPROOT}/config"
+# Validate the plugin folder name before using it in paths / rm -rf.
+case "$PDIR" in
+    ""|*/*|*..*)
+        echo "<ERROR> Invalid plugin folder (PDIR): '$PDIR'"
+        exit 2
+        ;;
+esac
 
-mkdir -p "$BACKUPCONFIG"
+# Credential-bearing config backup, 0700, at TWO locations that survive the
+# plugin file replacement during an update (the plugin data dir does NOT -
+# a backup stored only there is gone when postupgrade runs):
+#   primary:  plugin log dir (loxberry-only, logs survive updates)
+#   fallback: /tmp/vlx2mqtt-upgrade (created 0700, symlink-refused)
+LOGBACKUPROOT="${LBPLOG_SAFE}/${PDIR}/.upgrade-backup"
+TMPBACKUPROOT="/tmp/vlx2mqtt-upgrade"
 
+mkdir -p "${LOGBACKUPROOT}/config" || {
+    echo "<ERROR> Could not create backup folder ${LOGBACKUPROOT}/config"
+    exit 2
+}
+chmod 700 "$LOGBACKUPROOT" "${LOGBACKUPROOT}/config" 2>/dev/null || true
+
+TMPBACKUP_OK=""
+if [ ! -L "$TMPBACKUPROOT" ] && { [ ! -e "$TMPBACKUPROOT" ] || [ -d "$TMPBACKUPROOT" ]; }; then
+    if mkdir -p "${TMPBACKUPROOT}/config" 2>/dev/null; then
+        chmod 700 "$TMPBACKUPROOT" "${TMPBACKUPROOT}/config" 2>/dev/null || true
+        TMPBACKUP_OK=1
+    fi
+fi
 
 echo "<INFO> Command is: $COMMAND"
 echo "<INFO> Temporary folder is: $PTEMPDIR"
@@ -35,18 +59,32 @@ echo "<INFO> Plugin short name is: $PSHNAME"
 echo "<INFO> Installation folder is: $PDIR"
 echo "<INFO> Plugin version is: $PVERSION"
 echo "<INFO> Plugin CONFIG folder is: $PCONFIG"
-echo "<INFO> Backup root is: $BACKUPROOT"
+echo "<INFO> Primary backup root is: $LOGBACKUPROOT (tmp fallback: $TMPBACKUP_OK)"
+
+backup_config_to() {
+    local destroot="$1"
+    rm -rf "${destroot}/config/${PDIR}"
+    cp -a "$PCONFIG" "${destroot}/config/"
+    if [ $? -ne 0 ]; then
+        return 1
+    fi
+    chmod 600 "${destroot}/config/${PDIR}/vlx2mqtt.cfg" 2>/dev/null || true
+    return 0
+}
 
 # Preserve the full plugin config folder before update files overwrite defaults.
 if [ -d "$PCONFIG" ]; then
     echo "<INFO> Backing up existing config folder"
-    rm -rf "$BACKUPCONFIG/$PDIR"
-    cp -a "$PCONFIG" "$BACKUPCONFIG/"
-    if [ $? -ne 0 ]; then
-        echo "<ERROR> Failed to back up config folder from $PCONFIG"
+    backup_config_to "$LOGBACKUPROOT" || {
+        echo "<ERROR> Failed to back up config folder from $PCONFIG to $LOGBACKUPROOT"
         exit 2
+    }
+    echo "<OK> Config backup created at ${LOGBACKUPROOT}/config/${PDIR}"
+    if [ -n "$TMPBACKUP_OK" ]; then
+        backup_config_to "$TMPBACKUPROOT" && \
+            echo "<OK> Config backup created at ${TMPBACKUPROOT}/config/${PDIR}" || \
+            echo "<WARNING> Fallback backup to $TMPBACKUPROOT failed (primary backup exists)"
     fi
-    echo "<OK> Config backup created at $BACKUPCONFIG/$PDIR"
 else
     echo "<INFO> No existing config folder found at $PCONFIG - nothing to back up"
 fi

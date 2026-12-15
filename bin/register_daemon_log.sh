@@ -15,17 +15,15 @@ if [ ! -r "$LOG_LIB" ]; then
   exit 1
 fi
 
+if [ -L "$LOGDIR_PLUGIN" ] || [ -L "$FILENAME" ]; then
+  echo "Refusing to follow symlinked log path: $LOGDIR_PLUGIN" >&2
+  exit 1
+fi
+
 mkdir -p "$LOGDIR_PLUGIN"
 touch "$FILENAME"
-chmod 664 "$FILENAME" 2>/dev/null || true
+chmod 640 "$FILENAME" 2>/dev/null || true
 chown loxberry:loxberry "$FILENAME" 2>/dev/null || true
-
-PACKAGE="$PLUGIN"
-NAME="Daemon"
-LOGDIR=""
-APPEND=1
-STDERR=1
-LOGLEVEL=7
 
 . "$LOG_LIB"
 
@@ -41,6 +39,6 @@ LOGINF "This fixed daemon logfile is registered for LoxBerry loglist_html()."
 LOGOK "Daemon log file: $FILENAME"
 LOGEND "VLX2MQTT daemon log registration finished."
 
-chmod 664 "$FILENAME" 2>/dev/null || true
+chmod 640 "$FILENAME" 2>/dev/null || true
 chown loxberry:loxberry "$FILENAME" 2>/dev/null || true
 exit 0

@@ -103,12 +103,6 @@ Struktur:
   line-height: 1.4;
 }
 
-.vlx-small {
-  color: var(--vlx-muted);
-  font-size: .9em;
-  line-height: 1.35;
-}
-
 .vlx-grid-2 {
   display: grid;
   grid-template-columns: minmax(260px, 1fr) minmax(260px, 1fr);
@@ -770,29 +764,6 @@ select#topic_identifier {
   margin: .4em 0 .8em 0;
   font-size: .9em;
   color: var(--vlx-muted);
-}
-
-.vlx-text2value {
-  margin-top: .7em;
-  padding: 8px 10px;
-  border: 1px solid var(--vlx-border);
-  border-radius: var(--vlx-radius-md);
-  background: transparent;
-}
-
-.vlx-text2value summary {
-  padding: 0;
-  cursor: pointer;
-  font-weight: bold;
-}
-
-.vlx-text2value pre {
-  white-space: pre-wrap;
-  user-select: all;
-  padding: 8px;
-  border: 1px solid var(--vlx-border);
-  border-radius: var(--vlx-radius-sm);
-  background: #f7f7f7;
 }
 
 /* ------------------------------------------------------------------------

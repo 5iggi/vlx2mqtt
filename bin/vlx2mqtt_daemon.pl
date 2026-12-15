@@ -11,6 +11,7 @@ if (!$python || !@ARGV) {
 }
 
 my $logdir = '/opt/loxberry/log/plugins/vlx2mqtt';
+die "Refusing to follow symlinked log directory: $logdir\n" if -l $logdir;
 make_path($logdir) if !-d $logdir;
 
 # Keep daemon startup lean. Log registration is done during postinstall/postroot.

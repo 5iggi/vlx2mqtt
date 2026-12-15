@@ -36,6 +36,8 @@ VLX2MQTT_Loxone_Templates.zip
 4. Download `VO_VLX2MQTT.xml` for virtual outputs and import it into Loxone Config.
 5. Optionally download `README_Loxone_Export.txt` or the ZIP file.
 
+Devices are detected from the retained MQTT node topics at export time. If the service or broker is unreachable and no nodes are detected, the export contains only the global status/recovery topics and the README says so explicitly — no example or fallback devices are generated.
+
 ## Recommended topics for Loxone
 
 For Loxone integrations, the numeric `*_code` topics are recommended. They provide stable numeric values and are better suited for logic and status blocks than text or boolean values.
@@ -69,6 +71,8 @@ The existing text / boolean topic remains available as well:
 ```text
 <root_topic>/recovery/powercycle_required = true / false
 ```
+
+If `external_recovery_topic` is customized, the export uses that configured topic (and its `_code` twin) instead of the default shown above.
 
 ## Rain state
 

@@ -35,6 +35,8 @@ sudo systemctl restart vlx2mqtt.service
 tail -f /opt/loxberry/log/plugins/vlx2mqtt/vlx2mqtt.log
 ```
 
+The daemon reopens the log file automatically if it is renamed/deleted externally (e.g. by LoxBerry log cleanup) and rotates it by size, keeping numbered backups (`vlx2mqtt.log.1`, … — count configurable via `log_backup_count`, default 5) next to it. If the log seems to "lose" older entries, check those backup files too.
+
 ## Log view and LoxBerry log list
 
 The web interface provides two different log entry points:
@@ -49,8 +51,10 @@ LoxBerry logs  -> LoxBerry log list via loglist_html()
 If `vlx2mqtt.log` does not appear in the LoxBerry log list, the registration can be run manually:
 
 ```bash
-sudo /opt/loxberry/bin/plugins/vlx2mqtt/register_daemon_log.sh
+/opt/loxberry/bin/plugins/vlx2mqtt/register_daemon_log.sh
 ```
+
+Run this as the `loxberry` user (not via sudo/root) — running it as root can create log-session files owned by root that the daemon (running as `loxberry`) cannot append to.
 
 Afterwards reload the LoxBerry log page. If the service does not start, also check the systemd unit:
 
@@ -77,6 +81,8 @@ With credentials:
 ```bash
 mosquitto_sub -v -t 'vlx2mqtt/#' -u loxberry -P 'MQTT_PASSWORD'
 ```
+
+Note: a password passed with `-P` is visible to other local users in the process list (`ps`). Only do this on trusted systems / for short tests, and prefer broker accounts with restricted ACLs where possible.
 
 ## Expected basic topics
 
@@ -129,7 +135,7 @@ Current versions limit the rain/limitation read with:
 rain_read_timeout = 15.0
 ```
 
-With `verbose = 0`, known KLF/pyvlx network failures are logged in compact form. Enable `verbose = 1` for full stack traces.
+With `verbose = false`, known KLF/pyvlx network failures are logged in compact form. Enable `verbose = true` for full stack traces.
 
 If the log contains:
 
@@ -138,6 +144,28 @@ rain poll skipped: external recovery waiting
 ```
 
 this is expected: while `recovery/state=waiting` or `requested`, rain polling is paused if `rain_skip_during_recovery = true`.
+
+## Web UI shows "klf_connecting" although the KLF is connected
+
+The status line reads retained MQTT topics (`status_live`), cross-checked against `status_detail` and `health`. If it sticks:
+
+1. Compare the retained topics: `mosquitto_sub -v -t 'vlx2mqtt/status_live' -C 1`, likewise `status_detail` and `health` (check the `ts` freshness in health).
+2. Make sure only one daemon runs: `ps aux | grep vlx2mqtt` and `systemctl status vlx2mqtt.service` (PID and start count).
+3. Check that `root_topic` in the config has no typo: `grep root_topic /opt/loxberry/config/plugins/vlx2mqtt/vlx2mqtt.cfg`.
+4. On versions before 1.0.9, a paho callback signature mismatch could kill the MQTT loop thread (`on_publish` TypeError in the journal) so no publish reached the broker anymore: `journalctl -u vlx2mqtt.service | grep -i on_publish`. Update to at least 1.0.9 in that case.
+
+The daemon republishes all bridge status topics every minute and on every MQTT reconnect, so stale retained values heal themselves within about a minute (recovery topics refresh on change and on reconnect).
+
+## Settings lost after an update
+
+Updates back up the config folder before replacing plugin files (primary copy in the plugin log folder, fallback in `/tmp/vlx2mqtt-upgrade`) and restore it in `postinstall`/`postupgrade`. The daemon additionally keeps a last-known-good copy at `/opt/loxberry/log/plugins/vlx2mqtt/.config-backup/vlx2mqtt.cfg`. If the live config still contains placeholders (`KLF_WiFi_PASSWORT` / `MQTT_PASSWORT`) after an update, copy the newest backup back manually:
+
+```bash
+cp /opt/loxberry/log/plugins/vlx2mqtt/.config-backup/vlx2mqtt.cfg \
+   /opt/loxberry/config/plugins/vlx2mqtt/vlx2mqtt.cfg
+chmod 600 /opt/loxberry/config/plugins/vlx2mqtt/vlx2mqtt.cfg
+sudo systemctl restart vlx2mqtt.service
+```
 
 ## Recovery does not trigger
 
@@ -156,6 +184,8 @@ klf_connection_refused
 klf_disconnected
 klf_unreachable
 ```
+
+Authentication failures (`klf_auth_failed`, e.g. a wrong KLF password) intentionally do not trigger a power-cycle — fix the credentials in the configuration instead.
 
 ---
 

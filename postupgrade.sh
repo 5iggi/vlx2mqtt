@@ -19,24 +19,72 @@ PTEMPPATH=${6:-}        # Full temporary path during installation (if provided)
 
 # Only use variables that are really needed here.
 LBPCONFIG_SAFE=${LBPCONFIG:-/opt/loxberry/config/plugins}
+LBPLOG_SAFE=${LBPLOG:-/opt/loxberry/log/plugins}
 PCONFIG="${LBPCONFIG_SAFE}/${PDIR}"
 CFGFILE="${PCONFIG}/vlx2mqtt.cfg"
 
-BACKUPROOT="/tmp/${PTEMPDIR}_upgrade"
-BACKUPCONFIG="${BACKUPROOT}/config/${PDIR}"
+case "$PDIR" in
+    ""|*/*|*..*)
+        echo "<ERROR> Invalid plugin folder (PDIR): '$PDIR'"
+        exit 2
+        ;;
+esac
+
+# Backup locations must match preupgrade.sh (primary: plugin log dir 0700,
+# fallback: /tmp/vlx2mqtt-upgrade 0700, legacy pre-1.0.5: /tmp/<tmp>_upgrade).
+LOGBACKUPROOT="${LBPLOG_SAFE}/${PDIR}/.upgrade-backup"
+TMPBACKUPROOT="/tmp/vlx2mqtt-upgrade"
+
+LEGACY_BACKUPROOT=""
+case "$PTEMPDIR" in
+    ""|*/*|*..*) ;;
+    *) LEGACY_BACKUPROOT="/tmp/${PTEMPDIR}_upgrade" ;;
+esac
+
+# Last-known-good config copy maintained by the daemon next to the log file.
+KNOWNGOOD_CFG="${LBPLOG_SAFE}/${PDIR}/.config-backup/vlx2mqtt.cfg"
+
+# All upgrade backups contain credentials: remove them on every exit path
+# (the known-good copy is NOT removed - it is the standing fallback).
+cleanup_upgrade_backups() {
+    local d
+    for d in "$LOGBACKUPROOT" "$TMPBACKUPROOT" "$LEGACY_BACKUPROOT"; do
+        if [ -n "$d" ] && [ -d "$d" ]; then
+            rm -rf "$d"
+        fi
+    done
+}
+trap cleanup_upgrade_backups EXIT
 
 ensure_ini_key() {
+    # Insert "key = value" at the end of the [vlx2mqtt] section (before the
+    # next section or at EOF) if the key is not already present there.
+    # Fails (return 1) if the file cannot be rewritten.
     local file="$1"
     local key="$2"
     local value="$3"
+    local tmpfile="${file}.tmp.$$"
 
-    if grep -Eq "^[[:space:]]*${key}[[:space:]]*=" "$file" 2>/dev/null; then
+    awk -v key="$key" -v value="$value" '
+        /^[[:space:]]*\[/ {
+            if (insec && !found) { print key " = " value; found = 1 }
+            insec = 0
+        }
+        /^[[:space:]]*\[vlx2mqtt\][[:space:]]*$/ { insec = 1; print; next }
+        insec && $0 ~ ("^[[:space:]]*" key "[[:space:]]*=") { found = 1 }
+        { print }
+        END { if (insec && !found) print key " = " value }
+    ' "$file" > "$tmpfile" || { rm -f "$tmpfile"; return 1; }
+
+    if grep -Eq "^[[:space:]]*${key}[[:space:]]*=" "$tmpfile" 2>/dev/null && \
+       awk -v key="$key" '/^[[:space:]]*\[vlx2mqtt\][[:space:]]*$/ {insec=1; next} /^[[:space:]]*\[/ {insec=0} insec && $0 ~ ("^[[:space:]]*" key "[[:space:]]*=") {f=1} END {exit !f}' "$tmpfile"; then
+        cat "$tmpfile" > "$file" || { rm -f "$tmpfile"; return 1; }
+        rm -f "$tmpfile"
+        echo "<INFO> Added missing config key: ${key} = ${value}"
         return 0
     fi
-
-    printf '%s = %s
-' "$key" "$value" >> "$file"
-    echo "<INFO> Added missing config key: ${key} = ${value}"
+    rm -f "$tmpfile"
+    return 0
 }
 
 echo "<INFO> Command is: $COMMAND"
@@ -46,20 +94,51 @@ echo "<INFO> Plugin short name is: $PSHNAME"
 echo "<INFO> Installation folder is: $PDIR"
 echo "<INFO> Plugin version is: $PVERSION"
 echo "<INFO> Plugin CONFIG folder is: $PCONFIG"
-echo "<INFO> Backup root is: $BACKUPROOT"
+echo "<INFO> Log backup root is: $LOGBACKUPROOT"
 
-# Restore preserved config folder from preupgrade.
-if [ -d "$BACKUPCONFIG" ]; then
-    echo "<INFO> Restoring config folder from backup"
+# Restore preserved config folder from preupgrade. Candidate order:
+# log-dir backup, /tmp fallback, legacy /tmp location from older versions.
+RESTORE_SRC=""
+if [ -d "${LOGBACKUPROOT}/config/${PDIR}" ]; then
+    RESTORE_SRC="${LOGBACKUPROOT}/config/${PDIR}"
+elif [ -d "${TMPBACKUPROOT}/config/${PDIR}" ]; then
+    RESTORE_SRC="${TMPBACKUPROOT}/config/${PDIR}"
+elif [ -n "$LEGACY_BACKUPROOT" ] && [ -d "${LEGACY_BACKUPROOT}/config/${PDIR}" ]; then
+    RESTORE_SRC="${LEGACY_BACKUPROOT}/config/${PDIR}"
+fi
+
+RESTORED=0
+if [ -n "$RESTORE_SRC" ]; then
+    echo "<INFO> Restoring config folder from backup $RESTORE_SRC"
     mkdir -p "$PCONFIG"
-    cp -a "$BACKUPCONFIG/." "$PCONFIG/"
+    cp -a "$RESTORE_SRC/." "$PCONFIG/"
     if [ $? -ne 0 ]; then
         echo "<ERROR> Failed to restore config folder to $PCONFIG"
+        # Preserve a 0600 copy next to the live config for manual recovery
+        # instead of leaving credentials in a temp location.
+        if [ -f "$RESTORE_SRC/vlx2mqtt.cfg" ]; then
+            cp "$RESTORE_SRC/vlx2mqtt.cfg" "$PCONFIG/vlx2mqtt.cfg.upgrade-backup" 2>/dev/null || true
+            chmod 600 "$PCONFIG/vlx2mqtt.cfg.upgrade-backup" 2>/dev/null || true
+        fi
         exit 2
     fi
+    chmod 600 "$PCONFIG/vlx2mqtt.cfg" 2>/dev/null || true
     echo "<OK> Config folder restored"
-else
-    echo "<INFO> No backup config folder found at $BACKUPCONFIG - nothing to restore"
+    RESTORED=1
+fi
+
+if [ "$RESTORED" -ne 1 ]; then
+    # Last resort: daemon-maintained known-good copy - but only when the
+    # live config is missing or still an untouched placeholder default,
+    # never over real user settings.
+    if [ -f "$KNOWNGOOD_CFG" ] && { [ ! -f "$CFGFILE" ] || grep -q "KLF_WiFi_PASSWORT" "$CFGFILE" 2>/dev/null; }; then
+        mkdir -p "$PCONFIG"
+        cp "$KNOWNGOOD_CFG" "$CFGFILE" && chmod 600 "$CFGFILE" && \
+            echo "<OK> Config restored from known-good backup $KNOWNGOOD_CFG" || \
+            echo "<WARNING> Could not restore config from known-good backup $KNOWNGOOD_CFG"
+    else
+        echo "<INFO> No upgrade backup found - keeping existing config (if any)"
+    fi
 fi
 
 # Non-destructive migration for newer config keys introduced in later releases.
@@ -68,22 +147,35 @@ if [ -f "$CFGFILE" ]; then
     if ! grep -Eq "^[[:space:]]*\[vlx2mqtt\][[:space:]]*$" "$CFGFILE"; then
         printf '
 [vlx2mqtt]
-' >> "$CFGFILE"
+' >> "$CFGFILE" || { echo "<ERROR> Could not add [vlx2mqtt] section to $CFGFILE"; exit 2; }
         echo "<INFO> Added missing [vlx2mqtt] section to $CFGFILE"
     fi
 
-    ensure_ini_key "$CFGFILE" "topic_identifier" "name"
-    ensure_ini_key "$CFGFILE" "rain_poll_interval" "300"
-    ensure_ini_key "$CFGFILE" "publish_rain_raw_limit" "0"
+    ensure_ini_key "$CFGFILE" "topic_identifier" "name" || { echo "<ERROR> Failed to migrate config key topic_identifier"; exit 2; }
+    ensure_ini_key "$CFGFILE" "rain_poll_interval" "300" || { echo "<ERROR> Failed to migrate config key rain_poll_interval"; exit 2; }
+    ensure_ini_key "$CFGFILE" "rain_read_timeout" "15.0" || { echo "<ERROR> Failed to migrate config key rain_read_timeout"; exit 2; }
+    ensure_ini_key "$CFGFILE" "rain_skip_during_recovery" "true" || { echo "<ERROR> Failed to migrate config key rain_skip_during_recovery"; exit 2; }
+    ensure_ini_key "$CFGFILE" "publish_rain_raw_limit" "false" || { echo "<ERROR> Failed to migrate config key publish_rain_raw_limit"; exit 2; }
+    ensure_ini_key "$CFGFILE" "event_monitor_interval" "60" || { echo "<ERROR> Failed to migrate config key event_monitor_interval"; exit 2; }
+    ensure_ini_key "$CFGFILE" "event_stale_warn_seconds" "900" || { echo "<ERROR> Failed to migrate config key event_stale_warn_seconds"; exit 2; }
+    ensure_ini_key "$CFGFILE" "klf_reconnect_stale_seconds" "3600" || { echo "<ERROR> Failed to migrate config key klf_reconnect_stale_seconds"; exit 2; }
+    ensure_ini_key "$CFGFILE" "runtime_recovery_command_weight" "2" || { echo "<ERROR> Failed to migrate config key runtime_recovery_command_weight"; exit 2; }
+    ensure_ini_key "$CFGFILE" "runtime_recovery_rain_weight" "1" || { echo "<ERROR> Failed to migrate config key runtime_recovery_rain_weight"; exit 2; }
+    ensure_ini_key "$CFGFILE" "external_recovery_enabled" "false" || { echo "<ERROR> Failed to migrate config key external_recovery_enabled"; exit 2; }
+    ensure_ini_key "$CFGFILE" "external_recovery_threshold" "4" || { echo "<ERROR> Failed to migrate config key external_recovery_threshold"; exit 2; }
+    ensure_ini_key "$CFGFILE" "external_recovery_cooldown" "1800" || { echo "<ERROR> Failed to migrate config key external_recovery_cooldown"; exit 2; }
+    ensure_ini_key "$CFGFILE" "external_recovery_grace" "120" || { echo "<ERROR> Failed to migrate config key external_recovery_grace"; exit 2; }
+    ensure_ini_key "$CFGFILE" "preventive_recovery_hours" "0" || { echo "<ERROR> Failed to migrate config key preventive_recovery_hours"; exit 2; }
+    ensure_ini_key "$CFGFILE" "mqtt_tls" "false" || { echo "<ERROR> Failed to migrate config key mqtt_tls"; exit 2; }
+    ensure_ini_key "$CFGFILE" "log_max_bytes" "5242880" || { echo "<ERROR> Failed to migrate config key log_max_bytes"; exit 2; }
+    ensure_ini_key "$CFGFILE" "log_backup_count" "5" || { echo "<ERROR> Failed to migrate config key log_backup_count"; exit 2; }
 else
     echo "<INFO> No config file found at $CFGFILE - skipping migration"
 fi
 
-# Cleanup temporary upgrade backup.
-if [ -d "$BACKUPROOT" ]; then
-    echo "<INFO> Removing temporary backup folder"
-    rm -rf "$BACKUPROOT"
-fi
+# Cleanup upgrade backups (the EXIT trap also covers failure paths).
+echo "<INFO> Removing upgrade backup folders"
+cleanup_upgrade_backups
 
 echo "<OK> Upgrade restore/migration finished"
 exit 0

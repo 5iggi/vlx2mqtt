@@ -53,6 +53,17 @@ Diese Datei beschreibt die wichtigsten MQTT-Topics von VLX2MQTT.
 <root_topic>/<node>/rain_raw_limit
 ```
 
+## Node-Metadaten und Rückmeldungen
+
+```text
+<root_topic>/<node_id>/name              retained
+<root_topic>/<node_id>/node_id           retained
+<root_topic>/name_map/<sanitized_name>   retained, nur wenn der bereinigte Name eindeutig ist
+<root_topic>/<node>/set/ack              nur im Fehlerfall, nicht retained
+```
+
+Fehler-Rückmeldungen sehen so aus: `ERROR:<Wert>`.
+
 ## Steuerung per MQTT
 
 ```text
@@ -72,6 +83,8 @@ vlx2mqtt/Fenster_links/set = STOP
 vlx2mqtt/Fenster_links/set = 65
 ```
 
+Numerische Werte müssen zwischen `0` und `100` liegen und keine Nachkommastelle haben (`65.0` zählt als `65`). Ungültige Werte werden ignoriert (und geloggt), ohne den Gerätezustand zu ändern.
+
 ## Recovery-Topics
 
 ```text
@@ -83,6 +96,8 @@ vlx2mqtt/Fenster_links/set = 65
 <root_topic>/recovery/state
 <root_topic>/recovery/state_code
 ```
+
+Hinweis: Das `powercycle_required`-Paar folgt dem konfigurierten `external_recovery_topic` (Standard oben gezeigt); sein `_code`-Topic ist dasselbe Topic mit `_code`-Suffix. `reason`, `state` und `failure_count` liegen immer unter `<root_topic>/recovery/`.
 
 ## Numerische Codes
 
@@ -100,6 +115,7 @@ Gehört zu:
 ```text
 ok=1
 error=0
+stopped=0
 ```
 
 ### `status_detail_code`
@@ -120,6 +136,12 @@ klf_connection_refused=5
 klf_auth_failed=6
 klf_error=7
 starting=8
+service_running=1
+service_starting=2
+service_stopped=0
+service_stopping=0
+service_lost=0
+service_error=0
 unknown=99
 ```
 
@@ -157,6 +179,7 @@ Gehört zu:
 running=1
 starting=2
 stopped=0
+stopping=0
 lost=0
 error=0
 unknown=99
@@ -246,7 +269,7 @@ unknown=99
 
 ## Health JSON
 
-`<root_topic>/health` enthält eine JSON-Zusammenfassung mit Status, Servicezustand, KLF-Zustand, Recovery-Informationen, Statuscodes und Zählern.
+`<root_topic>/health` enthält eine JSON-Zusammenfassung mit `status`, `status_detail` und `status_live` (jeweils mit `*_code`), `service_state`, `klf_state`, `last_klf_error`, `last_klf_ok_ts`, `klf_reconnect_in`, den Recovery-Feldern (`recovery_requested`, `recovery_waiting`, `recovery_reason`, …), `failure_count`, `pyvlx_patch_failed` und `ts` (Publish-Zeitstempel in UTC). Sie wird jede Minute erneut veröffentlicht — ihr `ts` zeigt also auch, wie frisch der retained Status ist.
 
 ---
 

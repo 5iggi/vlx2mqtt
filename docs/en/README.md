@@ -41,8 +41,10 @@
 - topic identifier modes: `name` or `node_id`
 - optional external recovery / power-cycle trigger
 - optional preventive recovery trigger
+- automatic KLF reconnect (after recovery, repeated runtime failures, or long silence)
+- optional MQTT TLS for non-local brokers
 - Loxone Config export for Virtual UDP Inputs and Virtual Outputs
-- systemd service under LoxBerry
+- systemd service under LoxBerry (hardened unit, updates preserve your configuration)
 
 ## Design decisions
 
@@ -60,7 +62,8 @@ VLX2MQTT intentionally does not interpolate movements because remaining runtimes
 - VELUX KLF200 / Homecontrol IO
 - MQTT broker
 - Network access between LoxBerry and KLF200
-- Python 3 with `pyvlx` and `paho-mqtt`
+- Python 3 with `python3-venv` (checked by the installer)
+- Internet access to PyPI during installation/update (the installer installs `pyvlx>=0.2.19,<0.3` and `paho-mqtt>=1.6.1,<3.0` into a plugin-owned venv)
 
 ## Installation and operation
 
@@ -75,6 +78,8 @@ Restart service:
 ```bash
 sudo systemctl restart vlx2mqtt.service
 ```
+
+Updates preserve your existing configuration: before an update, the config folder is backed up next to the log file (and to a `/tmp` fallback), and restored afterwards. The daemon also keeps a last-known-good copy (`/opt/loxberry/log/plugins/vlx2mqtt/.config-backup/vlx2mqtt.cfg`) as a further safety net.
 
 ## Configuration
 
@@ -98,6 +103,12 @@ mqtt_host = 127.0.0.1
 mqtt_port = 1883
 mqtt_user = loxberry
 mqtt_pw = MQTT_PASSWORT
+# TLS (enable for non-local brokers; port then usually 8883)
+mqtt_tls = false
+mqtt_tls_cafile =
+mqtt_tls_certfile =
+mqtt_tls_keyfile =
+mqtt_tls_insecure = false
 root_topic = vlx2mqtt
 
 # Runtime
@@ -107,6 +118,10 @@ moving_timeout = 60.0
 backoff_max = 30.0
 verbose = false
 logfile = /opt/loxberry/log/plugins/vlx2mqtt/vlx2mqtt.log
+# Log rotation: main file rotates at log_max_bytes, keeping log_backup_count
+# numbered backups (vlx2mqtt.log.1, .2, ...) in the same folder.
+log_max_bytes = 5242880
+log_backup_count = 5
 topic_identifier = name
 
 # Rain / Event Monitor
@@ -116,6 +131,8 @@ rain_skip_during_recovery = true
 publish_rain_raw_limit = false
 event_monitor_interval = 60
 event_stale_warn_seconds = 900
+# Reconnect KLF session after this many seconds without any node update (0 = disabled)
+klf_reconnect_stale_seconds = 3600
 
 # Recovery / Power-Cycle
 external_recovery_enabled = false
@@ -139,13 +156,18 @@ preventive_recovery_hours = 0
 | `mqtt_port` | MQTT port, usually `1883` |
 | `mqtt_user` | MQTT username |
 | `mqtt_pw` | MQTT password |
+| `mqtt_tls` | `true` = encrypt the MQTT connection with TLS (for non-local brokers, port usually `8883`) |
+| `mqtt_tls_cafile`/`mqtt_tls_certfile`/`mqtt_tls_keyfile` | TLS certificate paths (CA or client cert/key), empty = system CAs/no client certificate |
+| `mqtt_tls_insecure` | `true` = skip broker certificate verification (not recommended) |
 | `root_topic` | Top-level MQTT topic, default `vlx2mqtt` |
 | `initial_delay` | Delay after startup before publishing the initial snapshot |
 | `connect_timeout` | Timeout for establishing the KLF connection |
 | `moving_timeout` | Watchdog time for ongoing movements |
 | `backoff_max` | Maximum wait time between reconnect attempts |
-| `verbose` | `0` = compact log, `1` = debug logging |
+| `verbose` | `false` = compact log, `true` = debug logging (`0`/`1` also accepted) |
 | `logfile` | Path to the log file |
+| `log_max_bytes` | Log rotation size in bytes (default `5242880` = 5 MB) |
+| `log_backup_count` | Number of rotated log backups to keep (`vlx2mqtt.log.1`, …; default `5`) |
 | `topic_identifier` | MQTT identifier per node: `name` or `node_id` |
 | `rain_poll_interval` | Polling interval for indirect rain state in seconds |
 | `rain_read_timeout` | Timeout per rain/limitation read; prevents long KLF/SSL hangs in normal logs |
@@ -158,7 +180,10 @@ preventive_recovery_hours = 0
 | `external_recovery_cooldown` | Minimum interval between recovery requests |
 | `external_recovery_grace` | Wait time after external recovery |
 | `external_recovery_topic` | MQTT topic for external power-cycle trigger |
-| `preventive_recovery_hours` | Optional preventive recovery trigger after X hours, `0` = disabled |
+| `preventive_recovery_hours` | Optional preventive recovery trigger after X hours, `0` = disabled (only active when `external_recovery_enabled` is also set) |
+| `runtime_recovery_command_weight` | Weight of failed movement commands in recovery counting (default 2) |
+| `runtime_recovery_rain_weight` | Weight of failed rain reads in recovery counting (default 1) |
+| `klf_reconnect_stale_seconds` | Rebuild the KLF session after this many seconds without a node update (`0` = disabled, default 3600); reconnects also happen after external recovery and after repeated runtime failures |
 
 ## Web interface
 
@@ -173,6 +198,8 @@ The LoxBerry web interface provides:
 - service actions: Restart, Stop, Show log, LoxBerry logs
 - Loxone Config export
 
+
+Saving in the web interface automatically restarts the service afterwards, because the daemon reads its configuration only at startup. If that restart fails, the UI shows an error and the service can be restarted manually (button or `systemctl restart vlx2mqtt.service`).
 
 ### Log views
 
@@ -237,6 +264,8 @@ If used, a secure PIN parameter can be added:
 index.cgi?ajax=statusvlx&secpin=1234
 ```
 
+Note: The PIN is only an additional check — a supplied invalid PIN is rejected, a missing PIN is not treated as an error. The primary protection is the LoxBerry admin login plus the same-origin check: all `ajax` actions and saving now require POST with an Origin/Referer from the same site (CSRF protection); GET calls are rejected.
+
 ### Supported `ajax` values
 
 ```text
@@ -274,7 +303,7 @@ For supported windows, VLX2MQTT can publish an indirect rain state. The read use
 
 ## Logging
 
-With `verbose = 0`, known KLF/pyvlx network failures are logged in compact form. Full stack traces remain available with `verbose = 1`.
+With `verbose = false`, known KLF/pyvlx network failures are logged in compact form. Full stack traces remain available with `verbose = true`.
 
 
 ```text
@@ -296,6 +325,8 @@ To make this file appear in the LoxBerry log list, it is registered through the 
 ```
 
 This script is not a permanently running component. It is used for log registration during installation or upgrade and can be executed manually if needed, for example after the LoxBerry log database has been cleaned or rebuilt.
+
+Log rotation: the daemon reopens the log file automatically if it is renamed or deleted externally (e.g. by LoxBerry log cleanup), and rotates it by size at `log_max_bytes` (default 5 MB), keeping `log_backup_count` numbered backups (`vlx2mqtt.log.1`, `.2`, ...) in the same folder. Older entries therefore remain on disk even when they leave the current main file shown in the log viewer. Window/shutter movements are logged at INFO level: command received, moving start/stop, terminal positions always, and intermediate positions throttled (every 5% travelled or 30 s). Rain changes and KLF status transitions are also logged.
 
 The systemd service starts VLX2MQTT through a small wrapper:
 

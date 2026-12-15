@@ -31,6 +31,8 @@ VLX2MQTT can request external recovery or a power-cycle when repeated KLF connec
 <root_topic>/recovery/state_code
 ```
 
+Note: the `powercycle_required` pair follows the configured `external_recovery_topic` (default `<root_topic>/recovery/powercycle_required`); its `_code` topic is the same topic with a `_code` suffix. The other recovery topics always live under `<root_topic>/recovery/`.
+
 ## Power-cycle request
 
 ```text
@@ -66,6 +68,10 @@ If the threshold is reached while `external_recovery_cooldown` is still active, 
 
 After the cooldown expires, `powercycle_required=true` and `powercycle_required_code=1` are published automatically if the KLF is still not connected.
 
+## After a requested power-cycle
+
+Once the grace time (`external_recovery_grace`) has elapsed, VLX2MQTT does not assume the old connection survived the power-cycle: it tears down the KLF session and reconnects automatically (reloading the node list). The same internal reconnect happens when the failure threshold is reached while external recovery is disabled — only the power-cycle request itself is skipped then.
+
 ## Runtime recovery
 
 VLX2MQTT detects recovery problems in two ways:
@@ -81,7 +87,11 @@ runtime_recovery_rain_weight = 1
 external_recovery_threshold = 4
 ```
 
-A failed movement / position command counts as `+2` by default. A failed rain / limitation read after retry counts as `+1`.
+A failed movement / position command counts as `+2` by default. A failed rain / limitation read after retry counts as `+1`. Authentication failures (`klf_auth_failed`, e.g. a wrong KLF password) deliberately do not count: a power-cycle cannot fix credentials — correct the configuration instead.
+
+## Preventive recovery
+
+With `preventive_recovery_hours > 0` (and `external_recovery_enabled = true`), VLX2MQTT requests a preventive external power-cycle at that interval — but only while the KLF is connected and no device is moving. The published reason is `preventive_interval` (code `10`); `preventive_recovery` is kept as a compatible alias with the same code. After the grace time, the daemon reconnects as described above, even if the external automation did not actually power-cycle the gateway.
 
 ## Rain polling during recovery
 

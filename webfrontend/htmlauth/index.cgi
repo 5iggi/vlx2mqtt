@@ -8,6 +8,7 @@ use CGI;
 use HTML::Template;
 use Config::Simple;
 use JSON;
+use Time::Local qw(timegm);
 use FindBin qw($Bin);
 use File::Path qw(make_path);
 use Encode qw(encode decode FB_CROAK);
@@ -73,6 +74,7 @@ my $download     = $cgi->param('download') // '';
 my $config_file  = '/opt/loxberry/config/plugins/vlx2mqtt/vlx2mqtt.cfg';
 my $service_name = 'vlx2mqtt.service';
 my $default_logfile = '/opt/loxberry/log/plugins/vlx2mqtt/vlx2mqtt.log';
+my $css_version = '1050';
 
 my %DEFAULTS = (
     'vlx2mqtt.klf_host'                    => 'VELUX-KLF.fritz.box',
@@ -81,6 +83,11 @@ my %DEFAULTS = (
     'vlx2mqtt.mqtt_port'                   => '1883',
     'vlx2mqtt.mqtt_user'                   => 'loxberry',
     'vlx2mqtt.mqtt_pw'                     => 'MQTT_PASSWORT',
+    'vlx2mqtt.mqtt_tls'                    => '0',
+    'vlx2mqtt.mqtt_tls_cafile'             => '',
+    'vlx2mqtt.mqtt_tls_certfile'           => '',
+    'vlx2mqtt.mqtt_tls_keyfile'            => '',
+    'vlx2mqtt.mqtt_tls_insecure'           => '0',
     'vlx2mqtt.root_topic'                  => 'vlx2mqtt',
     'vlx2mqtt.initial_delay'               => '2.5',
     'vlx2mqtt.connect_timeout'             => '30.0',
@@ -103,6 +110,7 @@ my %DEFAULTS = (
     'vlx2mqtt.publish_rain_raw_limit'      => '0',
     'vlx2mqtt.event_monitor_interval'      => '60',
     'vlx2mqtt.event_stale_warn_seconds'    => '900',
+    'vlx2mqtt.klf_reconnect_stale_seconds' => '3600',
 );
 
 sub template_path {
@@ -118,12 +126,34 @@ sub vlx_trim {
     $v = '' if !defined $v;
     $v =~ s/^\s+//;
     $v =~ s/\s+$//;
+    # Single-line fields only: strip CR/LF/control chars everywhere
+    # (prevents config-file injection via embedded newlines).
+    $v =~ s/[\r\n\x00-\x1f\x7f]//g;
     return $v;
 }
 
 sub bool_param {
     my ($name) = @_;
-    return defined $cgi->param($name) ? '1' : '0';
+    my $v = $cgi->param($name);
+    return '0' if !defined $v;
+    return '0' if $v =~ /^(?:0|false|no|off)$/i;
+    return '1';
+}
+
+sub csrf_ok {
+    # Same-origin check for state-changing requests: a browser-sent Origin
+    # (preferred) or Referer must match this host. Absent headers = reject.
+    my $host = $ENV{HTTP_HOST} // '';
+    return 0 if $host eq '';
+    for my $candidate (($ENV{HTTP_ORIGIN} // ''), ($ENV{HTTP_REFERER} // '')) {
+        next if $candidate eq '';
+        return ($candidate =~ m{^https?://\Q$host\E(?:[:/]|$)}) ? 1 : 0;
+    }
+    return 0;
+}
+
+sub request_is_post {
+    return uc($ENV{REQUEST_METHOD} // '') eq 'POST';
 }
 
 sub json_out {
@@ -141,7 +171,9 @@ sub ensure_daemon_log_file {
 
     # The log viewer expects a path below /opt/loxberry/log.
     # If a custom path points somewhere else, fall back to the plugin default.
-    if ($logfile !~ m{^/opt/loxberry/log/plugins/vlx2mqtt/}) {
+    if ($logfile !~ m{^/opt/loxberry/log/plugins/vlx2mqtt/}
+        || $logfile =~ m{(?:^|/)\.\.(?:/|$)}
+        || $logfile =~ m{\\}) {
         $logfile = $default_logfile;
     }
 
@@ -155,7 +187,7 @@ sub ensure_daemon_log_file {
             print {$fh} scalar(localtime) . " <INFO> Logfile recreated by VLX2MQTT web frontend for Log Manager display.
 ";
             close $fh;
-            chmod 0664, $logfile;
+            chmod 0640, $logfile;
         }
     }
 
@@ -167,13 +199,28 @@ sub logfile_relative_to_logroot {
     $logfile =~ s{^/opt/loxberry/log/}{};
     return $logfile;
 }
+my $cfg_load_failed = 0;
+
 sub load_cfg_hash {
     my ($file) = @_;
     my %cfg = %DEFAULTS;
     my $cs;
     eval { $cs = Config::Simple->new($file); };
+    if (($@ || !$cs) && -e $file) {
+        # Existing file could not be parsed: flag it so the save handler
+        # refuses to overwrite real settings with DEFAULTS placeholders.
+        $cfg_load_failed = 1;
+    }
     if (!$@ && $cs) {
         for my $key (keys %DEFAULTS) {
+            my $val = eval { $cs->param($key) };
+            $cfg{$key} = $val if defined $val;
+        }
+        # Preserve unknown/future keys (e.g. mqtt_tls_*) so saving in the UI
+        # never silently drops hand-edited options.
+        my @all_keys = eval { $cs->param() };
+        for my $key (@all_keys) {
+            next if !defined $key || exists $cfg{$key};
             my $val = eval { $cs->param($key) };
             $cfg{$key} = $val if defined $val;
         }
@@ -200,6 +247,11 @@ my @CFG_ORDER = (
     'vlx2mqtt.mqtt_port',
     'vlx2mqtt.mqtt_user',
     'vlx2mqtt.mqtt_pw',
+    'vlx2mqtt.mqtt_tls',
+    'vlx2mqtt.mqtt_tls_cafile',
+    'vlx2mqtt.mqtt_tls_certfile',
+    'vlx2mqtt.mqtt_tls_keyfile',
+    'vlx2mqtt.mqtt_tls_insecure',
     'vlx2mqtt.root_topic',
 
     '# Runtime',
@@ -218,6 +270,7 @@ my @CFG_ORDER = (
     'vlx2mqtt.publish_rain_raw_limit',
     'vlx2mqtt.event_monitor_interval',
     'vlx2mqtt.event_stale_warn_seconds',
+    'vlx2mqtt.klf_reconnect_stale_seconds',
 
     '# Recovery / Power-Cycle',
     'vlx2mqtt.external_recovery_enabled',
@@ -235,6 +288,8 @@ my %CFG_BOOL_KEYS = map { $_ => 1 } qw(
     vlx2mqtt.publish_rain_raw_limit
     vlx2mqtt.rain_skip_during_recovery
     vlx2mqtt.external_recovery_enabled
+    vlx2mqtt.mqtt_tls
+    vlx2mqtt.mqtt_tls_insecure
 );
 
 sub save_cfg_hash {
@@ -244,7 +299,9 @@ sub save_cfg_hash {
     }
 
     my %written;
-    open my $fh, '>:encoding(UTF-8)', $file or die "Cannot write config $file: $!";
+    # Atomic write via temp file + rename (never truncate the only config).
+    my $tmpfile = "$file.tmp.$$";
+    open my $fh, '>:encoding(UTF-8)', $tmpfile or die "Cannot write config $tmpfile: $!";
     print {$fh} "[vlx2mqtt]\n\n";
 
     for my $entry (@CFG_ORDER) {
@@ -256,6 +313,7 @@ sub save_cfg_hash {
         my $key = $entry;
         $key =~ s/^vlx2mqtt\.//;
         my $val = defined $cfg->{$entry} ? $cfg->{$entry} : '';
+        $val =~ s/[\r\n\x00-\x1f\x7f]//g;
         $val = cfg_bool($val) ? 'true' : 'false' if $CFG_BOOL_KEYS{$entry};
         print {$fh} "$key = $val\n";
         $written{$entry} = 1;
@@ -268,12 +326,14 @@ sub save_cfg_hash {
             my $key = $entry;
             $key =~ s/^vlx2mqtt\.//;
             my $val = defined $cfg->{$entry} ? $cfg->{$entry} : '';
+            $val =~ s/[\r\n\x00-\x1f\x7f]//g;
             $val = cfg_bool($val) ? 'true' : 'false' if $CFG_BOOL_KEYS{$entry};
             print {$fh} "$key = $val\n";
         }
     }
-    close $fh or die "Cannot close config $file: $!";
-    chmod 0600, $file;
+    close $fh or do { my $e = $!; unlink $tmpfile; die "Cannot close config $tmpfile: $e" };
+    chmod 0600, $tmpfile;
+    rename($tmpfile, $file) or do { my $e = $!; unlink $tmpfile; die "Cannot replace config $file: $e" };
 }
 
 sub ensure_config_file {
@@ -326,6 +386,20 @@ sub run_service_action {
         message => ($rc == 0 ? 'ok' : "$action failed (rc=$rc)"),
     };
 }
+sub mqtt_tls_args {
+    my ($cfg) = @_;
+    return () if !cfg_bool($cfg->{'vlx2mqtt.mqtt_tls'});
+    my @args;
+    push @args, ('--tls-cafile', $cfg->{'vlx2mqtt.mqtt_tls_cafile'})
+        if defined $cfg->{'vlx2mqtt.mqtt_tls_cafile'} && $cfg->{'vlx2mqtt.mqtt_tls_cafile'} ne '';
+    push @args, ('--tlscert', $cfg->{'vlx2mqtt.mqtt_tls_certfile'})
+        if defined $cfg->{'vlx2mqtt.mqtt_tls_certfile'} && $cfg->{'vlx2mqtt.mqtt_tls_certfile'} ne '';
+    push @args, ('--tlskey', $cfg->{'vlx2mqtt.mqtt_tls_keyfile'})
+        if defined $cfg->{'vlx2mqtt.mqtt_tls_keyfile'} && $cfg->{'vlx2mqtt.mqtt_tls_keyfile'} ne '';
+    push @args, '--insecure' if cfg_bool($cfg->{'vlx2mqtt.mqtt_tls_insecure'});
+    return @args;
+}
+
 sub mqtt_read_topic_once {
     my ($cfg, $topic) = @_;
     return (1, 'Invalid topic', undef) unless defined $topic && $topic ne '';
@@ -339,6 +413,7 @@ sub mqtt_read_topic_once {
         '-t', $topic
     );
 
+    push @cmd, mqtt_tls_args($cfg);
     push @cmd, ('-u', $cfg->{'vlx2mqtt.mqtt_user'})
         if defined $cfg->{'vlx2mqtt.mqtt_user'} && $cfg->{'vlx2mqtt.mqtt_user'} ne '';
     push @cmd, ('-P', $cfg->{'vlx2mqtt.mqtt_pw'})
@@ -363,6 +438,7 @@ sub mqtt_cmd_base {
     my @cmd = ('mosquitto_sub', '-h', $cfg->{'vlx2mqtt.mqtt_host'}, '-p', $cfg->{'vlx2mqtt.mqtt_port'});
     push @cmd, ('-u', $cfg->{'vlx2mqtt.mqtt_user'}) if defined $cfg->{'vlx2mqtt.mqtt_user'} && $cfg->{'vlx2mqtt.mqtt_user'} ne '';
     push @cmd, ('-P', $cfg->{'vlx2mqtt.mqtt_pw'}) if defined $cfg->{'vlx2mqtt.mqtt_pw'} && $cfg->{'vlx2mqtt.mqtt_pw'} ne '';
+    push @cmd, mqtt_tls_args($cfg);
     return @cmd;
 }
 
@@ -425,7 +501,7 @@ sub read_nodes_from_mqtt {
             $nodes{$1}{id} = $1;
             $nodes{$1}{name} = $payload;
         } elsif ($path =~ /^(\d+)\/node_id$/) {
-            $nodes{$1}{id} = $payload || $1;
+            $nodes{$1}{id} = $1;
         } elsif ($path =~ /^name_map\/(.+)$/) {
             my $name = $1;
             my $id = $payload;
@@ -437,19 +513,35 @@ sub read_nodes_from_mqtt {
             $rain{$1} = 1;
         }
     }
-    if (!%nodes) {
-        my @fallback = ('Fenster_links', 'Fenster_rechts', 'Rollladen_links', 'Rollladen_rechts');
-        for my $i (0..$#fallback) {
-            $nodes{$i} = { id => $i, name => $fallback[$i] };
-        }
-        $rain{'Fenster_links'} = 1;
-        $rain{'Fenster_rechts'} = 1;
+    # No silent fabrication: if the broker/service delivered no node topics,
+    # the export simply contains no per-node templates (the export README
+    # tells the user that no nodes were detected).
+    # Mirror the daemon's topic sanitizing (sanitize_topic_part) incl.
+    # collision fallback to the numeric node_id, so export topics match
+    # the topics the daemon actually publishes.
+    my %san_counts;
+    for my $nid (keys %nodes) {
+        my $sn = $nodes{$nid}{name} // '';
+        $sn =~ s/^\s+//;
+        $sn =~ s/\s+$//;
+        $sn =~ s/ /_/g;
+        $sn =~ s/[^A-Za-z0-9_\-]/_/g;
+        $nodes{$nid}{san} = $sn;
+        $san_counts{$sn}++ if $sn ne '';
     }
     my @out;
     for my $id (sort { $a <=> $b } keys %nodes) {
         my $name = $nodes{$id}{name} || "node_$id";
-        my $topic_id = (($cfg->{'vlx2mqtt.topic_identifier'} || 'name') eq 'node_id') ? $id : $name;
-        push @out, { id => $id, name => $name, topic_id => $topic_id, title => title_safe($name), rain => ($rain{$topic_id} || $rain{$name} || ($name =~ /fenster/i ? 1 : 0)) };
+        my $sn = $nodes{$id}{san} // '';
+        my $topic_id;
+        if (($cfg->{'vlx2mqtt.topic_identifier'} || 'name') eq 'node_id') {
+            $topic_id = $id;
+        } elsif ($sn ne '' && ($san_counts{$sn} || 0) == 1) {
+            $topic_id = $sn;
+        } else {
+            $topic_id = $id;
+        }
+        push @out, { id => $id, name => $name, topic_id => $topic_id, title => title_safe($name), rain => (($rain{$topic_id} || $rain{$name}) ? 1 : 0) };
     }
     return @out;
 }
@@ -475,8 +567,10 @@ sub build_viu_xml {
     $x .= viu_cmd(title=>'vlx2mqtt_status_detail_code', check=>"MQTT:\\i$root/status_detail_code=\\i\\v", analog=>1, unit=>'<v>');
     $x .= viu_cmd(title=>'vlx2mqtt_status_live_code', check=>"MQTT:\\i$root/status_live_code=\\i\\v", analog=>1, unit=>'<v>');
     $x .= viu_cmd(title=>'vlx2mqtt_service_status_code', check=>"MQTT:\\i$root/service_status_code=\\i\\v", analog=>1, unit=>'<v>');
-    $x .= viu_cmd(title=>'Recovery_PowerCycleRequired', check=>"MQTT:\\i$root/recovery/powercycle_required=\\i\\v", analog=>0);
-    $x .= viu_cmd(title=>'Recovery_PowerCycleRequired_Code', check=>"MQTT:\\i$root/recovery/powercycle_required_code=\\i\\v", analog=>1, unit=>'<v>');
+    my $rec_topic = vlx_trim($cfg->{'vlx2mqtt.external_recovery_topic'} || "$root/recovery/powercycle_required");
+    my $rec_code_topic = ($rec_topic =~ /_code$/) ? $rec_topic : "${rec_topic}_code";
+    $x .= viu_cmd(title=>'Recovery_PowerCycleRequired', check=>"MQTT:\\i$rec_topic=\\i\\v", analog=>0);
+    $x .= viu_cmd(title=>'Recovery_PowerCycleRequired_Code', check=>"MQTT:\\i$rec_code_topic=\\i\\v", analog=>1, unit=>'<v>');
     $x .= viu_cmd(title=>'Recovery_Reason', check=>"MQTT:\\i$root/recovery/reason=\\i\\v", analog=>0);
     $x .= viu_cmd(title=>'Recovery_FailureCount', check=>"MQTT:\\i$root/recovery/failure_count=\\i\\v", analog=>1, unit=>'<v>');
     $x .= viu_cmd(title=>'Recovery_Reason_Code', check=>"MQTT:\\i$root/recovery/reason_code=\\i\\v", analog=>1, unit=>'<v>');
@@ -528,7 +622,8 @@ sub build_export_readme {
     my $tid = $cfg->{'vlx2mqtt.topic_identifier'} || 'name';
     my @nodes = read_nodes_from_mqtt($cfg);
     my $node_txt = join("\n", map { "- $_->{name} (node_id=$_->{id}, topic_id=$_->{topic_id})" } @nodes);
-    return "VLX2MQTT Loxone Config Export\n==============================\n\nExport host: $host\nRoot topic:  $root\nIdentifier:  $tid\n\nIncluded files:\n- VIU_VLX2MQTT.xml: Virtual UDP Input template for values from the MQTT gateway.\n- VO_VLX2MQTT.xml: Virtual Output template for commands to the MQTT gateway.\n\nUse the *_code topics for status values in Loxone wherever possible.\n\nDetected nodes:\n$node_txt\n\nStatus code overview:\n- status_code: ok=1, error=0\n- status_detail_code/status_live_code: klf_connected=1, klf_connecting=2, klf_disconnected=3, klf_unreachable=4, unknown=99\n- service_status_code: running=1, starting=2, stopped/lost/error=0\n- recovery/powercycle_required_code: 0=no power-cycle required, 1=power-cycle required\n- recovery/state_code: idle=0, requested=1, waiting=2\n- <node>/rain_code: 0=no rain, 1=rain\n\nImport VIU_VLX2MQTT.xml as Virtual UDP Inputs and VO_VLX2MQTT.xml as Virtual Outputs.\n";
+    $node_txt = "none detected - is the vlx2mqtt service running and connected to the MQTT broker?" if !@nodes;
+    return "VLX2MQTT Loxone Config Export\n==============================\n\nExport host: $host\nRoot topic:  $root\nIdentifier:  $tid\n\nIncluded files:\n- VIU_VLX2MQTT.xml: Virtual UDP Input template for values from the MQTT gateway.\n- VO_VLX2MQTT.xml: Virtual Output template for commands to the MQTT gateway.\n\nUse the *_code topics for status values in Loxone wherever possible.\n\nDetected nodes:\n$node_txt\n\nStatus code overview:\n- status_code: ok=1, error/stopped=0\n- status_detail_code/status_live_code: klf_connected=1, klf_connecting=2, klf_disconnected=3, klf_unreachable=4, klf_connection_refused=5, klf_auth_failed=6, klf_error=7, starting=8, unknown=99 (detail may also be service_running=1, service_starting=2, service_stopped/service_stopping/service_lost/service_error=0)\n- service_status_code: running=1, starting=2, stopped/stopping/lost/error=0, unknown=99\n- recovery/powercycle_required_code: 0=no power-cycle required, 1=power-cycle required\n- recovery/state_code: idle=0, requested=1, waiting=2\n- <node>/rain_code: 0=no rain, 1=rain\n\nImport VIU_VLX2MQTT.xml as Virtual UDP Inputs and VO_VLX2MQTT.xml as Virtual Outputs.\n";
 }
 
 
@@ -631,6 +726,30 @@ sub validate_config {
             if !defined $cfg->{$required} || vlx_trim($cfg->{$required}) eq '';
     }
 
+    for my $hostkey (qw(vlx2mqtt.klf_host vlx2mqtt.mqtt_host)) {
+        my $h = $cfg->{$hostkey};
+        return 'CFG.INVALID_HOST'
+            if length($h) > 253 || $h !~ /^[A-Za-z0-9.\-:]+$/;
+    }
+
+    for my $strkey (qw(vlx2mqtt.klf_pw vlx2mqtt.mqtt_user vlx2mqtt.mqtt_pw)) {
+        return 'CFG.INVALID_HOST'
+            if defined $cfg->{$strkey} && length($cfg->{$strkey}) > 200;
+    }
+
+    return 'CFG.INVALID_ROOT_TOPIC'
+        unless $cfg->{'vlx2mqtt.root_topic'} =~ /^[A-Za-z0-9_\-]+(?:\/[A-Za-z0-9_\-]+)*$/
+            && length($cfg->{'vlx2mqtt.root_topic'}) <= 200;
+
+    my $logfile = $cfg->{'vlx2mqtt.logfile'} // '';
+    return 'CFG.INVALID_LOGFILE'
+        if $logfile !~ m{^/opt/loxberry/log/plugins/vlx2mqtt/[A-Za-z0-9_\-./]+\.log$}
+            || $logfile =~ m{(?:^|/)\.\.(?:/|$)};
+
+    my $rectopic = $cfg->{'vlx2mqtt.external_recovery_topic'} // '';
+    return 'CFG.INVALID_TOPIC'
+        if $rectopic ne '' && ($rectopic !~ /^[A-Za-z0-9_\-]+(?:\/[A-Za-z0-9_\-]+)*$/ || length($rectopic) > 200);
+
     return 'CFG.INVALID_MQTT_PORT'
         unless $cfg->{'vlx2mqtt.mqtt_port'} =~ /^\d+$/
             && $cfg->{'vlx2mqtt.mqtt_port'} >= 1
@@ -663,7 +782,8 @@ sub validate_config {
             && $cfg->{'vlx2mqtt.event_stale_warn_seconds'} >= 60;
 
     return 'CFG.INVALID_RECOVERY_THRESHOLD'
-        unless $cfg->{'vlx2mqtt.external_recovery_threshold'} =~ /^\d+$/;
+        unless $cfg->{'vlx2mqtt.external_recovery_threshold'} =~ /^\d+$/
+            && $cfg->{'vlx2mqtt.external_recovery_threshold'} >= 1;
 
     return 'CFG.INVALID_RUNTIME_RECOVERY_COMMAND_WEIGHT'
         unless $cfg->{'vlx2mqtt.runtime_recovery_command_weight'} =~ /^\d+$/
@@ -684,6 +804,27 @@ sub validate_config {
 
     return 'CFG.INVALID_TOPIC_IDENTIFIER'
         unless ($cfg->{'vlx2mqtt.topic_identifier'} || '') =~ /^(?:name|node_id)$/;
+
+    return 'CFG.INVALID_RECONNECT_STALE'
+        unless defined $cfg->{'vlx2mqtt.klf_reconnect_stale_seconds'}
+            && $cfg->{'vlx2mqtt.klf_reconnect_stale_seconds'} =~ /^\d+$/
+            && $cfg->{'vlx2mqtt.klf_reconnect_stale_seconds'} <= 604800;
+
+    # Upper bounds so typos cannot create absurd waits/weights.
+    return 'CFG.INVALID_INITIAL_DELAY' if $cfg->{'vlx2mqtt.initial_delay'} > 3600;
+    return 'CFG.INVALID_CONNECT_TIMEOUT' if $cfg->{'vlx2mqtt.connect_timeout'} > 600;
+    return 'CFG.INVALID_MOVING_TIMEOUT' if $cfg->{'vlx2mqtt.moving_timeout'} > 3600;
+    return 'CFG.INVALID_BACKOFF_MAX' if $cfg->{'vlx2mqtt.backoff_max'} > 3600;
+    return 'CFG.INVALID_RAIN_POLL_INTERVAL' if $cfg->{'vlx2mqtt.rain_poll_interval'} > 86400;
+    return 'CFG.INVALID_RAIN_READ_TIMEOUT' if $cfg->{'vlx2mqtt.rain_read_timeout'} > 600;
+    return 'CFG.INVALID_EVENT_MONITOR_INTERVAL' if $cfg->{'vlx2mqtt.event_monitor_interval'} > 86400;
+    return 'CFG.INVALID_EVENT_STALE_WARN_SECONDS' if $cfg->{'vlx2mqtt.event_stale_warn_seconds'} > 604800;
+    return 'CFG.INVALID_RECOVERY_THRESHOLD' if $cfg->{'vlx2mqtt.external_recovery_threshold'} > 1000;
+    return 'CFG.INVALID_RUNTIME_RECOVERY_COMMAND_WEIGHT' if $cfg->{'vlx2mqtt.runtime_recovery_command_weight'} > 100;
+    return 'CFG.INVALID_RUNTIME_RECOVERY_RAIN_WEIGHT' if $cfg->{'vlx2mqtt.runtime_recovery_rain_weight'} > 100;
+    return 'CFG.INVALID_RECOVERY_COOLDOWN' if $cfg->{'vlx2mqtt.external_recovery_cooldown'} > 604800;
+    return 'CFG.INVALID_RECOVERY_GRACE' if $cfg->{'vlx2mqtt.external_recovery_grace'} > 86400;
+    return 'CFG.INVALID_PREVENTIVE_RECOVERY' if $cfg->{'vlx2mqtt.preventive_recovery_hours'} > 8760;
 
     return undef;
 }
@@ -747,7 +888,7 @@ sub vlx_show_lx_logs_page {
     my $helplink     = 'https://github.com/5iggi/vlx2mqtt/blob/main/docs/README.md';
     my $helptemplate = 'help.html';
     $htmlhead = '' if !defined $htmlhead;
-    $htmlhead .= qq{<link rel="stylesheet" href="/plugins/vlx2mqtt/css/vlx2mqtt.css?v=1043">\n};
+    $htmlhead .= qq{<link rel="stylesheet" href="/plugins/vlx2mqtt/css/vlx2mqtt.css?v=$css_version">\n};
     LoxBerry::Web::lbheader($plugintitle, $helplink, $helptemplate);
     print qq{<div class="vlx-page">};
     print qq{<div class="vlx-actions vlx-log-nav"><a class="vlx-button" href="index.cgi" data-role="none"><span class="pi pi-arrow-left"></span> Zur&uuml;ck</a></div>};
@@ -758,7 +899,8 @@ sub vlx_show_lx_logs_page {
 }
 
 my $cfg = load_cfg_hash($config_file);
-ensure_config_file($config_file, $cfg);
+# Deliberately do not create the config file on a plain page load (GET):
+# defaults are used in-memory and the file is created by postinstall or on save.
 
 if ($cgi->param('showlog')) {
     my $showlog = vlx_trim($cgi->param('showlog') // 'sessions');
@@ -782,6 +924,9 @@ if ($download) {
     if (check_pin_if_supplied()) {
         json_out({ error => 1, message => 'Invalid PIN' });
     }
+    if (!csrf_ok()) {
+        json_out({ error => 1, message => 'CSRF check failed' });
+    }
     if ($download eq 'loxone_viu') {
         send_download('VIU_VLX2MQTT.xml', 'application/xml', build_viu_xml($cfg));
     } elsif ($download eq 'loxone_vo') {
@@ -799,18 +944,49 @@ if ($ajax) {
     if (check_pin_if_supplied()) {
         json_out({ error => 1, message => 'Invalid PIN' });
     }
+    if (!request_is_post() || !csrf_ok()) {
+        json_out({ error => 1, message => 'CSRF check failed' });
+    }
 
     if ($ajax eq 'statusvlx') {
         my ($active, $pid) = service_status();
-        my $state_topic = vlx_trim($cfg->{'vlx2mqtt.root_topic'}) . '/status_live';
+        my $root_topic_vlx = vlx_trim($cfg->{'vlx2mqtt.root_topic'} || 'vlx2mqtt');
+        my $state_topic = $root_topic_vlx . '/status_live';
         my ($err, $msg, $payload) = mqtt_read_topic_once($cfg, $state_topic);
+        my $klf_status = $err ? 'unknown' : $payload;
+
+        # Cross-check transient/stale retained values: a single lost publish
+        # can leave status_live stuck at klf_connecting although the daemon
+        # is connected already (its log then says klf_connected). Prefer
+        # status_detail, then a fresh health topic, as secondary sources.
+        if ($err || !defined $klf_status || $klf_status eq 'klf_connecting' || $klf_status eq 'starting') {
+            my ($e2, $m2, $detail) = mqtt_read_topic_once($cfg, $root_topic_vlx . '/status_detail');
+            if (!$e2 && defined $detail && $detail eq 'klf_connected') {
+                $klf_status = 'klf_connected';
+            } else {
+                my ($e3, $m3, $health_json) = mqtt_read_topic_once($cfg, $root_topic_vlx . '/health');
+                if (!$e3 && defined $health_json && $health_json ne '') {
+                    my $h = eval { JSON->new->decode($health_json) };
+                    if ($h && ref $h eq 'HASH' && $h->{klf_state}
+                        && $h->{klf_state} ne 'klf_connecting' && $h->{klf_state} ne 'starting') {
+                        my $fresh = 0;
+                        my $hts = $h->{ts} || $h->{last_klf_ok_ts} || '';
+                        if ($hts =~ /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})/) {
+                            my $epoch = eval { timegm($6, $5, $4, $3, $2 - 1, $1) };
+                            $fresh = ($epoch && (time() - $epoch) >= 0 && (time() - $epoch) <= 180) ? 1 : 0;
+                        }
+                        $klf_status = $h->{klf_state} if $fresh;
+                    }
+                }
+            }
+        }
 
         json_out({
             error      => 0,
             pid        => $pid,
             state      => $active,
             message    => ($active eq 'active' ? 'OK' : $active),
-            klf_status => ($err ? 'unknown' : $payload),
+            klf_status => $klf_status,
         });
     }
     elsif ($ajax eq 'restartvlx') {
@@ -821,6 +997,11 @@ if ($ajax) {
     }
     elsif ($ajax eq 'gettopic') {
         my $topic = vlx_trim($cgi->param('topic') // '');
+        my $root = vlx_trim($cfg->{'vlx2mqtt.root_topic'} || 'vlx2mqtt');
+        if ($topic eq '' || $topic =~ /[+#]/ || $topic =~ m{^\$SYS}
+            || !($topic eq $root || substr($topic, 0, length($root) + 1) eq "$root/")) {
+            json_out({ error => 1, topic => $topic, payload => undef, message => 'Topic outside root topic not allowed' });
+        }
         my ($err, $msg, $payload) = mqtt_read_topic_once($cfg, $topic);
 
         json_out({
@@ -835,7 +1016,7 @@ if ($ajax) {
     }
 }
 
-if ($cgi->param('save')) {
+if ($cgi->param('save') && request_is_post() && csrf_ok() && !check_pin_if_supplied() && !$cfg_load_failed) {
     my %newcfg = %{$cfg};
 
     $newcfg{'vlx2mqtt.klf_host'} = vlx_trim($cgi->param('klf_host'));
@@ -893,67 +1074,91 @@ if ($cgi->param('save')) {
             $notice_visible = 1;
             $cfg = \%newcfg;
         } else {
-            $notice = lang('CFG.SAVE_OK', 'Configuration saved. Please restart the service so the changes become effective.');
-            $notice_class = 'notice-success';
+            # The daemon reads its config only at startup, so restart it right
+            # away to make the saved values effective (same gated POST/CSRF
+            # context as the save itself; run_service_action logs the action).
+            my $restart = run_service_action('restart');
+            if ($restart->{error}) {
+                $notice = lang('CFG.SAVE_OK_RESTART_FAILED', 'Configuration saved, but restarting the service failed. Please restart it manually.');
+                $notice_class = 'notice-error';
+            } else {
+                $notice = lang('CFG.SAVE_OK_RESTARTED', 'Configuration saved and service restarted. The KLF connection is re-established automatically - this can take a few seconds.');
+                $notice_class = 'notice-success';
+            }
             $notice_visible = 1;
             $cfg = \%newcfg;
         }
     }
+} elsif ($cgi->param('save')) {
+    $notice = $cfg_load_failed
+        ? 'Existing configuration could not be read - saving refused to avoid overwriting it. Please check vlx2mqtt.cfg.'
+        : lang('CFG.CSRF_FAILED', 'Save rejected: invalid or missing security check (CSRF/PIN). Please submit the form again from this page.');
+    $notice_class = 'notice-error';
+    $notice_visible = 1;
 }
 
 my ($active, $pid) = service_status();
 my $service_state = ($active eq 'active') ? 'OK' : 'STOPPED';
 my $service_color = ($active eq 'active') ? 'green' : 'gray';
 
+my $i18n_json = JSON->new->canonical(1)->encode({
+    serviceError   => lang('UI.SERVICE_ERROR', 'Service status unavailable'),
+    restarting     => lang('UI.RESTARTING', 'Restarting...'),
+    restartFailed  => lang('UI.RESTART_FAILED', 'Restart failed'),
+    stopping       => lang('UI.STOPPING', 'Stopping...'),
+    stopFailed     => lang('UI.STOP_FAILED', 'Stop failed'),
+    unknown        => lang('UI.UNKNOWN', 'unknown'),
+    confirmRestart => lang('UI.CONFIRM_RESTART', 'Restart the VLX2MQTT service?'),
+    confirmStop    => lang('UI.CONFIRM_STOP', 'Stop the VLX2MQTT service?'),
+});
+
 $template->param(
-    SERVICE_STATE                       => maybe_unmangle($service_state),
-    SERVICE_PID                         => maybe_unmangle($pid),
-    SERVICE_COLOR                       => $service_color,
-    NOTICE                              => maybe_unmangle($notice),
-    NOTICE_CLASS                        => $notice_class,
+    I18N_JSON                           => $i18n_json,
+    NOTICE                              => xml_escape(maybe_unmangle($notice)),
+    NOTICE_CLASS                        => xml_escape($notice_class),
     NOTICE_VISIBLE                      => $notice_visible,
-    DOC_LINK                            => $doc_link,
-    LBOX_EXPORT_HOST                    => export_host($cfg),
+    DOC_LINK                            => xml_escape($doc_link),
+    LBOX_EXPORT_HOST                    => xml_escape(export_host($cfg)),
     LBOX_VIU_PORT                       => '11883',
     LBOX_VO_PORT                        => '11884',
-    LBOX_ROOT_TOPIC                     => maybe_unmangle($cfg->{'vlx2mqtt.root_topic'} || 'vlx2mqtt'),
-    LBOX_TOPIC_IDENTIFIER               => maybe_unmangle($cfg->{'vlx2mqtt.topic_identifier'} || 'name'),
-    klf_host                            => maybe_unmangle($cfg->{'vlx2mqtt.klf_host'}),
-    klf_pw                              => maybe_unmangle($cfg->{'vlx2mqtt.klf_pw'}),
-    mqtt_host                           => maybe_unmangle($cfg->{'vlx2mqtt.mqtt_host'}),
-    mqtt_port                           => maybe_unmangle($cfg->{'vlx2mqtt.mqtt_port'}),
-    mqtt_user                           => maybe_unmangle($cfg->{'vlx2mqtt.mqtt_user'}),
-    mqtt_pw                             => maybe_unmangle($cfg->{'vlx2mqtt.mqtt_pw'}),
-    root_topic                          => maybe_unmangle($cfg->{'vlx2mqtt.root_topic'}),
-    initial_delay                       => maybe_unmangle($cfg->{'vlx2mqtt.initial_delay'}),
-    connect_timeout                     => maybe_unmangle($cfg->{'vlx2mqtt.connect_timeout'}),
-    moving_timeout                      => maybe_unmangle($cfg->{'vlx2mqtt.moving_timeout'}),
-    backoff_max                         => maybe_unmangle($cfg->{'vlx2mqtt.backoff_max'}),
-    logfile                             => maybe_unmangle($cfg->{'vlx2mqtt.logfile'}),
+    LBOX_ROOT_TOPIC                     => xml_escape(maybe_unmangle($cfg->{'vlx2mqtt.root_topic'} || 'vlx2mqtt')),
+    LBOX_TOPIC_IDENTIFIER               => xml_escape(maybe_unmangle($cfg->{'vlx2mqtt.topic_identifier'} || 'name')),
+    klf_host                            => xml_escape(maybe_unmangle($cfg->{'vlx2mqtt.klf_host'})),
+    klf_pw                              => xml_escape(maybe_unmangle($cfg->{'vlx2mqtt.klf_pw'})),
+    mqtt_host                           => xml_escape(maybe_unmangle($cfg->{'vlx2mqtt.mqtt_host'})),
+    mqtt_port                           => xml_escape(maybe_unmangle($cfg->{'vlx2mqtt.mqtt_port'})),
+    mqtt_user                           => xml_escape(maybe_unmangle($cfg->{'vlx2mqtt.mqtt_user'})),
+    mqtt_pw                             => xml_escape(maybe_unmangle($cfg->{'vlx2mqtt.mqtt_pw'})),
+    root_topic                          => xml_escape(maybe_unmangle($cfg->{'vlx2mqtt.root_topic'})),
+    initial_delay                       => xml_escape(maybe_unmangle($cfg->{'vlx2mqtt.initial_delay'})),
+    connect_timeout                     => xml_escape(maybe_unmangle($cfg->{'vlx2mqtt.connect_timeout'})),
+    moving_timeout                      => xml_escape(maybe_unmangle($cfg->{'vlx2mqtt.moving_timeout'})),
+    backoff_max                         => xml_escape(maybe_unmangle($cfg->{'vlx2mqtt.backoff_max'})),
+    logfile                             => xml_escape(maybe_unmangle($cfg->{'vlx2mqtt.logfile'})),
     debug_verbose_checked               => (cfg_bool($cfg->{'vlx2mqtt.verbose'}) ? 'checked' : ''),
     external_recovery_enabled_checked   => (cfg_bool($cfg->{'vlx2mqtt.external_recovery_enabled'}) ? 'checked' : ''),
-    external_recovery_threshold         => maybe_unmangle($cfg->{'vlx2mqtt.external_recovery_threshold'}),
-    runtime_recovery_command_weight     => maybe_unmangle($cfg->{'vlx2mqtt.runtime_recovery_command_weight'} || '2'),
-    runtime_recovery_rain_weight        => maybe_unmangle($cfg->{'vlx2mqtt.runtime_recovery_rain_weight'} || '1'),
-    external_recovery_cooldown          => maybe_unmangle($cfg->{'vlx2mqtt.external_recovery_cooldown'}),
-    external_recovery_grace             => maybe_unmangle($cfg->{'vlx2mqtt.external_recovery_grace'}),
-    external_recovery_topic             => maybe_unmangle($cfg->{'vlx2mqtt.external_recovery_topic'}),
-    preventive_recovery_hours           => maybe_unmangle($cfg->{'vlx2mqtt.preventive_recovery_hours'}),
+    external_recovery_threshold         => xml_escape(maybe_unmangle($cfg->{'vlx2mqtt.external_recovery_threshold'})),
+    runtime_recovery_command_weight     => xml_escape(maybe_unmangle($cfg->{'vlx2mqtt.runtime_recovery_command_weight'} || '2')),
+    runtime_recovery_rain_weight        => xml_escape(maybe_unmangle($cfg->{'vlx2mqtt.runtime_recovery_rain_weight'} || '1')),
+    external_recovery_cooldown          => xml_escape(maybe_unmangle($cfg->{'vlx2mqtt.external_recovery_cooldown'})),
+    external_recovery_grace             => xml_escape(maybe_unmangle($cfg->{'vlx2mqtt.external_recovery_grace'})),
+    external_recovery_topic             => xml_escape(maybe_unmangle($cfg->{'vlx2mqtt.external_recovery_topic'})),
+    preventive_recovery_hours           => xml_escape(maybe_unmangle($cfg->{'vlx2mqtt.preventive_recovery_hours'})),
     topic_identifier_name_selected      => (($cfg->{'vlx2mqtt.topic_identifier'} || 'name') eq 'name' ? 'selected' : ''),
     topic_identifier_node_id_selected   => (($cfg->{'vlx2mqtt.topic_identifier'} || 'name') eq 'node_id' ? 'selected' : ''),
-    rain_poll_interval                  => maybe_unmangle($cfg->{'vlx2mqtt.rain_poll_interval'} || '300'),
-    rain_read_timeout                   => maybe_unmangle($cfg->{'vlx2mqtt.rain_read_timeout'} || '15.0'),
+    rain_poll_interval                  => xml_escape(maybe_unmangle($cfg->{'vlx2mqtt.rain_poll_interval'} || '300')),
+    rain_read_timeout                   => xml_escape(maybe_unmangle($cfg->{'vlx2mqtt.rain_read_timeout'} || '15.0')),
     rain_skip_during_recovery_checked   => (cfg_bool($cfg->{'vlx2mqtt.rain_skip_during_recovery'}) ? 'checked' : ''),
     publish_rain_raw_limit_checked      => (cfg_bool($cfg->{'vlx2mqtt.publish_rain_raw_limit'}) ? 'checked' : ''),
-    event_monitor_interval             => maybe_unmangle($cfg->{'vlx2mqtt.event_monitor_interval'} || '60'),
-    event_stale_warn_seconds            => maybe_unmangle($cfg->{'vlx2mqtt.event_stale_warn_seconds'} || '900'),
-    ICON_SRC                            => get_plugin_icon(128) || '/system/images/icons/vlx2mqtt/icon.svg',
+    event_monitor_interval             => xml_escape(maybe_unmangle($cfg->{'vlx2mqtt.event_monitor_interval'} || '60')),
+    event_stale_warn_seconds            => xml_escape(maybe_unmangle($cfg->{'vlx2mqtt.event_stale_warn_seconds'} || '900')),
+    ICON_SRC                            => xml_escape(get_plugin_icon(128) || '/system/images/icons/vlx2mqtt/icon.svg'),
 );
 
 my $plugintitle  = 'VLX2MQTT KLF200 Bridge';
 my $helplink     = $doc_link;
 my $helptemplate = 'help.html';
-our $htmlhead = qq{<link rel="stylesheet" href="/plugins/vlx2mqtt/css/vlx2mqtt.css?v=1043">
+our $htmlhead = qq{<link rel="stylesheet" href="/plugins/vlx2mqtt/css/vlx2mqtt.css?v=$css_version">
 };
 LoxBerry::Web::lbheader($plugintitle, $helplink, $helptemplate);
 print $template->output();

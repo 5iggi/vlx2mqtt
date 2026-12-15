@@ -94,7 +94,7 @@ ZIP
 | Numeric `*_code` topics | [DE](de/MQTT_TOPICS.md) / [EN](en/MQTT_TOPICS.md) |
 | Loxone XML export | [DE](de/LOXONE.md) / [EN](en/LOXONE.md) |
 | Recovery / power cycle | [DE](de/RECOVERY.md) / [EN](en/RECOVERY.md) |
-| Runtime recovery log cleanup | [DE](de/TROUBLESHOOTING.md) / [EN](en/TROUBLESHOOTING.md) |
+| Log rotation, stale status & settings after updates | [DE](de/TROUBLESHOOTING.md) / [EN](en/TROUBLESHOOTING.md) |
 | Log views and LoxBerry log list | [DE](de/README.md#logging) / [EN](en/README.md#logging) |
 | Service and diagnostics | [DE](de/TROUBLESHOOTING.md) / [EN](en/TROUBLESHOOTING.md) |
 
@@ -102,13 +102,22 @@ ZIP
 
 ```text
 README.md
-CHANGELOG.md
+LICENSE
+release.md.txt
+plugin.cfg
+release.cfg / prerelease.cfg
+postinstall.sh / postroot.sh / preupgrade.sh / postupgrade.sh
 docs/
   README.md
   de/
   en/
-examples/
-  loxone/
+LoxoneStatusTemplates/
+bin/
+config/
+icons/
+templates/
+webfrontend/
+uninstall/
 ```
 
 ---

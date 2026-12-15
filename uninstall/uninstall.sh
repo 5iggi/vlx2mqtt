@@ -54,27 +54,29 @@ echo "<INFO> Plugin Config folder is: $PCONFIG"
 echo "<INFO> Plugin SBIN folder is: $PSBIN"
 echo "<INFO> Plugin BIN folder is: $PBIN"
 
+FAIL=0
+
 echo "<INFO> Stopping systemd service if present"
-if systemctl list-unit-files | grep -q "^$SERVICE_NAME"; then
+if systemctl list-unit-files | grep -q "^vlx2mqtt\.service"; then
   systemctl stop "$SERVICE_NAME" >/dev/null 2>&1 && \
     echo "<OK> Stopped $SERVICE_NAME" || \
-    echo "<WARNING> Could not stop $SERVICE_NAME (maybe already stopped)"
+    { echo "<WARNING> Could not stop $SERVICE_NAME (maybe already stopped)"; FAIL=1; }
 else
   echo "<INFO> $SERVICE_NAME not registered"
 fi
 
 echo "<INFO> Disabling systemd service if present"
-if systemctl list-unit-files | grep -q "^$SERVICE_NAME"; then
+if systemctl list-unit-files | grep -q "^vlx2mqtt\.service"; then
   systemctl disable "$SERVICE_NAME" >/dev/null 2>&1 && \
     echo "<OK> Disabled $SERVICE_NAME" || \
-    echo "<WARNING> Could not disable $SERVICE_NAME"
+    { echo "<WARNING> Could not disable $SERVICE_NAME"; FAIL=1; }
 fi
 
 echo "<INFO> Removing service file if present"
 if [ -f "$SERVICE_FILE" ]; then
   rm -f "$SERVICE_FILE" && \
     echo "<OK> Removed $SERVICE_FILE" || \
-    echo "<WARNING> Could not remove $SERVICE_FILE"
+    { echo "<WARNING> Could not remove $SERVICE_FILE"; FAIL=1; }
 else
   echo "<INFO> No service file found at $SERVICE_FILE"
 fi
@@ -82,12 +84,29 @@ fi
 echo "<INFO> Reloading systemd"
 systemctl daemon-reload >/dev/null 2>&1 && \
   echo "<OK> systemd daemon reloaded" || \
-  echo "<WARNING> systemctl daemon-reload failed"
+  { echo "<WARNING> systemctl daemon-reload failed"; FAIL=1; }
 
 echo "<INFO> Resetting failed systemd state"
 systemctl reset-failed "$SERVICE_NAME" >/dev/null 2>&1 && \
   echo "<OK> Reset failed state for $SERVICE_NAME" || \
   echo "<INFO> No failed state to reset"
+
+echo "<INFO> Removing legacy upgrade backup (if any)"
+case "$PTEMPDIR" in
+  ""|*/*|*..*) ;;
+  *)
+    if [ -d "/tmp/${PTEMPDIR}_upgrade" ]; then
+      rm -rf "/tmp/${PTEMPDIR}_upgrade" && \
+        echo "<OK> Removed legacy backup /tmp/${PTEMPDIR}_upgrade" || \
+        { echo "<WARNING> Could not remove legacy backup"; FAIL=1; }
+    fi
+    ;;
+esac
+
+if [ "$FAIL" -ne 0 ]; then
+  echo "<WARNING> vlx2mqtt uninstall cleanup finished with warnings"
+  exit 1
+fi
 
 echo "<OK> vlx2mqtt uninstall cleanup finished"
 exit 0

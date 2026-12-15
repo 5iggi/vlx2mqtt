@@ -35,6 +35,8 @@ sudo systemctl restart vlx2mqtt.service
 tail -f /opt/loxberry/log/plugins/vlx2mqtt/vlx2mqtt.log
 ```
 
+Der Daemon öffnet die Logdatei automatisch neu, wenn sie extern umbenannt/gelöscht wird (z. B. durch die LoxBerry-Logbereinigung), und rotiert sie größenbasiert mit nummerierten Backups (`vlx2mqtt.log.1`, … — Anzahl per `log_backup_count` konfigurierbar, Standard 5) daneben. Wirken ältere Einträge „verschwunden“, auch diese Backup-Dateien prüfen.
+
 ## Logansicht und LoxBerry-Logliste
 
 Die Weboberfläche bietet zwei unterschiedliche Logzugänge:
@@ -49,8 +51,10 @@ LoxBerry-Logs  -> LoxBerry-Logliste über loglist_html()
 Wenn `vlx2mqtt.log` nicht in der LoxBerry-Logliste angezeigt wird, kann die Registrierung manuell erneut ausgeführt werden:
 
 ```bash
-sudo /opt/loxberry/bin/plugins/vlx2mqtt/register_daemon_log.sh
+/opt/loxberry/bin/plugins/vlx2mqtt/register_daemon_log.sh
 ```
+
+Diesen Befehl als Benutzer `loxberry` ausführen (nicht per sudo/root) — als root ausgeführt können Log-Session-Dateien entstehen, die root gehören und in die der als `loxberry` laufende Dienst nicht schreiben kann.
 
 Danach die LoxBerry-Logseite neu laden. Falls der Dienst nicht startet, zusätzlich den systemd-Eintrag prüfen:
 
@@ -77,6 +81,8 @@ Mit Zugangsdaten:
 ```bash
 mosquitto_sub -v -t 'vlx2mqtt/#' -u loxberry -P 'MQTT_PASSWORT'
 ```
+
+Hinweis: Ein mit `-P` übergebenes Passwort ist für andere lokale Benutzer in der Prozessliste (`ps`) sichtbar. Nur auf vertrauten Systemen / für kurze Tests verwenden und nach Möglichkeit Broker-Konten mit eingeschränkten ACLs bevorzugen.
 
 ## Erwartete Grundtopics
 
@@ -129,7 +135,7 @@ Aktuelle Versionen begrenzen die Regen-/Limitation-Abfrage mit:
 rain_read_timeout = 15.0
 ```
 
-Bei `verbose = 0` werden bekannte KLF-/pyvlx-Netzwerkfehler kompakt geloggt. Für vollständige Stacktraces `verbose = 1` aktivieren.
+Bei `verbose = false` werden bekannte KLF-/pyvlx-Netzwerkfehler kompakt geloggt. Für vollständige Stacktraces `verbose = true` aktivieren.
 
 Wenn im Log steht:
 
@@ -138,6 +144,28 @@ rain poll skipped: external recovery waiting
 ```
 
 ist das korrekt: Während `recovery/state=waiting` oder `requested` wird Rain-Polling bei `rain_skip_during_recovery = true` pausiert.
+
+## Weboberfläche zeigt „klf_connecting“, obwohl die KLF verbunden ist
+
+Die Statuszeile liest retained MQTT-Topics (`status_live`), gegengeprüft über `status_detail` und `health`. Wenn sie hängt:
+
+1. Retained Topics vergleichen: `mosquitto_sub -v -t 'vlx2mqtt/status_live' -C 1`, ebenso `status_detail` und `health` (dort auf die `ts`-Frische achten).
+2. Sicherstellen, dass nur ein Daemon läuft: `ps aux | grep vlx2mqtt` und `systemctl status vlx2mqtt.service` (PID und Startanzahl).
+3. `root_topic` in der Config auf Tippfehler prüfen: `grep root_topic /opt/loxberry/config/plugins/vlx2mqtt/vlx2mqtt.cfg`.
+4. In Versionen vor 1.0.9 konnte eine falsche paho-Callback-Signatur den MQTT-Loop-Thread töten (`on_publish`-TypeError im Journal), sodass kein Publish mehr den Broker erreichte: `journalctl -u vlx2mqtt.service | grep -i on_publish`. In diesem Fall auf mindestens 1.0.9 aktualisieren.
+
+Der Daemon veröffentlicht alle Bridge-Status-Topics jede Minute und bei jeder MQTT-Neuverbindung erneut — veraltete retained Werte heilen daher innerhalb etwa einer Minute von selbst (Recovery-Topics werden bei Änderung und bei Reconnect aktualisiert).
+
+## Einstellungen nach einem Update verloren
+
+Updates sichern den Config-Ordner vor dem Ersetzen der Plugin-Dateien (primär im Plugin-Logordner, Fallback in `/tmp/vlx2mqtt-upgrade`) und stellen ihn in `postinstall`/`postupgrade` wieder her. Der Daemon hält zusätzlich eine Last-known-good-Kopie unter `/opt/loxberry/log/plugins/vlx2mqtt/.config-backup/vlx2mqtt.cfg`. Enthält die Live-Config nach einem Update noch Platzhalter (`KLF_WiFi_PASSWORT` / `MQTT_PASSWORT`), die neueste Sicherung manuell zurückkopieren:
+
+```bash
+cp /opt/loxberry/log/plugins/vlx2mqtt/.config-backup/vlx2mqtt.cfg \
+   /opt/loxberry/config/plugins/vlx2mqtt/vlx2mqtt.cfg
+chmod 600 /opt/loxberry/config/plugins/vlx2mqtt/vlx2mqtt.cfg
+sudo systemctl restart vlx2mqtt.service
+```
 
 ## Recovery löst nicht aus
 
@@ -156,6 +184,8 @@ klf_connection_refused
 klf_disconnected
 klf_unreachable
 ```
+
+Authentifizierungsfehler (`klf_auth_failed`, z. B. ein falsches KLF-Passwort) lösen bewusst keinen Power-Cycle aus — stattdessen die Zugangsdaten in der Konfiguration korrigieren.
 
 ---
 
