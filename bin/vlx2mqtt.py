@@ -136,6 +136,7 @@ DEFAULT_CFG = {
     "rain_read_timeout": 15.0,
     "rain_skip_during_recovery": True,
     "klf_reconnect_stale_seconds": 3600,
+    "status_refresh_interval": 300,
     "publish_rain_raw_limit": False,
     "event_monitor_interval": 60,
     "event_stale_warn_seconds": 900,
@@ -305,6 +306,12 @@ def load_cfg_file(path: str) -> dict:
     cfg["klf_reconnect_stale_seconds"] = _cfg_int(sec, "klf_reconnect_stale_seconds", cfg["klf_reconnect_stale_seconds"])
     if cfg["klf_reconnect_stale_seconds"] < 0:
         cfg["klf_reconnect_stale_seconds"] = DEFAULT_CFG["klf_reconnect_stale_seconds"]
+    cfg["status_refresh_interval"] = _cfg_int(sec, "status_refresh_interval", cfg["status_refresh_interval"])
+    if cfg["status_refresh_interval"] < 0:
+        cfg["status_refresh_interval"] = DEFAULT_CFG["status_refresh_interval"]
+    elif 0 < cfg["status_refresh_interval"] < 30:
+        print("WARNING: status_refresh_interval below 30s clamped to 30 (KLF load)", file=sys.stderr)
+        cfg["status_refresh_interval"] = 30
 
     return cfg
 
@@ -2353,6 +2360,29 @@ async def cleanup_pyvlx_instance(instance, reason: str = "") -> None:
 # KLF / pyvlx
 # ============================================================
 
+def _create_pyvlx_client():
+    """Create PyVLX client with heartbeat state-loading disabled if supported.
+
+    Newer pyvlx versions poll every node every 30 s from their heartbeat.
+    This bridge does its own gentler periodic refresh (status_refresh_task),
+    so the heartbeat's all-state polling is turned off where the option
+    exists to avoid double traffic on the KLF200 (Blind/DualRollerShutter
+    may still be polled by the heartbeat itself). The keep-alive GetState
+    part of the heartbeat remains active in all versions.
+    """
+    try:
+        params = inspect.signature(PyVLX.__init__).parameters
+    except Exception:
+        params = {}
+    if "heartbeat_load_all_states" in params:
+        return PyVLX(
+            host=CFG["klf_host"],
+            password=CFG["klf_pw"],
+            heartbeat_load_all_states=False,
+        )
+    return PyVLX(host=CFG["klf_host"], password=CFG["klf_pw"])
+
+
 async def connect_pyvlx(stop_event: asyncio.Event):
     global pyvlx
     global LAST_KLF_ERROR, LAST_KLF_OK_TS, KLF_RECONNECT_IN, KLF_STATE
@@ -2396,7 +2426,7 @@ async def connect_pyvlx(stop_event: asyncio.Event):
 
         try:
             logging.info("pyvlx connect attempt %d", attempt)
-            pyvlx = PyVLX(host=CFG["klf_host"], password=CFG["klf_pw"])
+            pyvlx = _create_pyvlx_client()
             await asyncio.wait_for(pyvlx.load_nodes(), timeout=CFG["connect_timeout"])
 
             LAST_KLF_ERROR = None
@@ -2617,6 +2647,118 @@ async def poll_rain_sensors_once():
                     "true" if rain else "false",
                     raw_limit,
                 )
+
+def _node_is_moving_for_refresh(node, st: dict) -> bool:
+    """Skip status refresh while a node is moving: a StatusRequest issued
+    mid-travel can make the KLF emit spurious completion/overruled
+    notifications (same rationale as pyvlx's own heartbeat)."""
+    if st.get("moving") or st.get("stop_in_progress"):
+        return True
+    return bool(getattr(node, "is_opening", False) or getattr(node, "is_closing", False))
+
+
+async def _refresh_node_status(node) -> bool:
+    """Request the current status of one node. Returns True only if the
+    KLF actually answered.
+
+    Uses pyvlx's StatusRequest API directly (present in all released
+    pyvlx versions; their heartbeat uses it the same way). Falls back to
+    node.update_status() where that helper exists (newer/unreleased
+    pyvlx) if the StatusRequest class cannot be imported.
+    """
+    if pyvlx is None:
+        return False
+    StatusRequest = None
+    try:
+        from pyvlx.api.status_request import StatusRequest as _SR
+        StatusRequest = _SR
+    except Exception:
+        StatusRequest = None
+
+    if StatusRequest is not None:
+        req = StatusRequest(pyvlx, node.node_id)
+        await req.do_api_call()
+        return bool(getattr(req, "success", False))
+
+    if hasattr(node, "update_status"):
+        # Fallback only (StatusRequest unavailable): success cannot be
+        # verified on this path, so a completed call counts as answered.
+        await node.update_status()
+        return True
+    return False
+
+
+async def status_refresh_task():
+    """Gently re-read each node's status at a long interval.
+
+    The KLF200 house status monitor pushes changes, but on some setups
+    (old pyvlx heartbeat behavior, missed frames) idle nodes would
+    otherwise look stale forever and trigger the stale-session reconnect.
+    This refresh uses _refresh_node_status() (pyvlx StatusRequest API), updates the
+    last-update timestamp on every successful response, and runs the full
+    node-update handling when the position actually changed without a
+    callback. Moving nodes are skipped (see _node_is_moving_for_refresh).
+    """
+    try:
+        interval = int(float(CFG.get("status_refresh_interval", 300) or 0))
+    except Exception:
+        interval = 300
+    if interval <= 0:
+        logging.debug("status refresh disabled (status_refresh_interval=0)")
+        return
+
+    while True:
+        await asyncio.sleep(interval)
+        try:
+            if KLF_STATE != "klf_connected" or pyvlx is None:
+                continue
+
+            for node in list(getattr(pyvlx, "nodes", []) or []):
+                if not isinstance(node, OpeningDevice):
+                    continue
+                stkey = get_node_state_key(node)
+                with STATE_LOCK:
+                    st = NODE_STATE.get(stkey)
+                if st is None or _node_is_moving_for_refresh(node, st):
+                    continue
+
+                old_pos = parse_position(node)
+                try:
+                    _refresh_ok = await asyncio.wait_for(
+                        _refresh_node_status(node),
+                        timeout=max(5.0, float(CFG.get("rain_read_timeout", 15.0) or 15.0)),
+                    )
+                except Exception as exc:
+                    logging.warning(
+                        "status refresh failed for %s: %s",
+                        st.get("topic_id") or stkey,
+                        _compact_exception_text(exc),
+                    )
+                    continue
+                if not _refresh_ok:
+                    # pyvlx swallows its internal timeout - without an actual
+                    # response we must not fake freshness.
+                    logging.warning(
+                        "status refresh failed for %s: no response from KLF",
+                        st.get("topic_id") or stkey,
+                    )
+                    continue
+
+                # Successful KLF response = alive + fresh state, even if the
+                # response frame was consumed without a device callback.
+                with STATE_LOCK:
+                    st["last_update_ts"] = time.time()
+                new_pos = parse_position(node)
+                if new_pos is not None and new_pos != old_pos and new_pos != st.get("last_published_pos"):
+                    await on_node_update(node)
+                await asyncio.sleep(0.5)
+
+        except asyncio.CancelledError:
+            return
+        except Exception:
+            logging.exception("status_refresh_task error")
+            await asyncio.sleep(5)
+
 
 async def poll_rain_sensors():
     """
@@ -3498,6 +3640,7 @@ async def _run_klf_session(stop_event: asyncio.Event, reconnect_event: asyncio.E
         asyncio.create_task(publish_health_task()),
         asyncio.create_task(moving_watchdog()),
         asyncio.create_task(poll_rain_sensors()),
+        asyncio.create_task(status_refresh_task()),
         asyncio.create_task(preventive_recovery_task()),
         asyncio.create_task(recovery_clear_monitor_task()),
         asyncio.create_task(recovery_waiting_monitor_task()),

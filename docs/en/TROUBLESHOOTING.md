@@ -121,6 +121,7 @@ VLX2MQTT intentionally works event-driven. If no position updates arrive:
 3. Check log for KLF / pyvlx errors.
 4. Check event monitor warnings.
 5. Move a device physically and observe MQTT output.
+6. Check whether the log shows periodic `status refresh failed` warnings — then the KLF is reachable for commands but not answering status requests reliably; check KLF load/connections in parallel.
 
 ## Old MQTT topics remain visible
 

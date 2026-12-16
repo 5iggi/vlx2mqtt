@@ -112,6 +112,7 @@ my %DEFAULTS = (
     'vlx2mqtt.event_monitor_interval'      => '60',
     'vlx2mqtt.event_stale_warn_seconds'    => '900',
     'vlx2mqtt.klf_reconnect_stale_seconds' => '3600',
+    'vlx2mqtt.status_refresh_interval'     => '300',
     'vlx2mqtt.log_max_bytes'               => '5242880',
     'vlx2mqtt.log_backup_count'            => '5',
 );
@@ -276,6 +277,7 @@ my @CFG_ORDER = (
     'vlx2mqtt.event_monitor_interval',
     'vlx2mqtt.event_stale_warn_seconds',
     'vlx2mqtt.klf_reconnect_stale_seconds',
+    'vlx2mqtt.status_refresh_interval',
 
     '# Recovery / Power-Cycle',
     'vlx2mqtt.external_recovery_enabled',
@@ -837,6 +839,11 @@ sub validate_config {
             && $cfg->{'vlx2mqtt.klf_reconnect_stale_seconds'} =~ /^\d+$/
             && $cfg->{'vlx2mqtt.klf_reconnect_stale_seconds'} <= 604800;
 
+    return 'CFG.INVALID_STATUS_REFRESH'
+        unless defined $cfg->{'vlx2mqtt.status_refresh_interval'}
+            && $cfg->{'vlx2mqtt.status_refresh_interval'} =~ /^\d+$/
+            && $cfg->{'vlx2mqtt.status_refresh_interval'} <= 86400;
+
     # Upper bounds so typos cannot create absurd waits/weights.
     return 'CFG.INVALID_INITIAL_DELAY' if $cfg->{'vlx2mqtt.initial_delay'} > 3600;
     return 'CFG.INVALID_CONNECT_TIMEOUT' if $cfg->{'vlx2mqtt.connect_timeout'} > 600;
@@ -1124,6 +1131,7 @@ if ($cgi->param('save') && request_is_post() && csrf_ok() && !check_pin_if_suppl
     $newcfg{'vlx2mqtt.publish_rain_raw_limit'} = bool_param('publish_rain_raw_limit');
     $newcfg{'vlx2mqtt.event_monitor_interval'} = vlx_trim($cgi->param('event_monitor_interval'));
     $newcfg{'vlx2mqtt.event_stale_warn_seconds'} = vlx_trim($cgi->param('event_stale_warn_seconds'));
+    $newcfg{'vlx2mqtt.status_refresh_interval'} = vlx_trim($cgi->param('status_refresh_interval')) || '300';
     $newcfg{'vlx2mqtt.external_recovery_enabled'} = bool_param('external_recovery_enabled');
     $newcfg{'vlx2mqtt.external_recovery_threshold'} = vlx_trim($cgi->param('external_recovery_threshold'));
     $newcfg{'vlx2mqtt.runtime_recovery_command_weight'} = vlx_trim($cgi->param('runtime_recovery_command_weight')) || '2';
@@ -1239,6 +1247,7 @@ $template->param(
     publish_rain_raw_limit_checked      => (cfg_bool($cfg->{'vlx2mqtt.publish_rain_raw_limit'}) ? 'checked' : ''),
     event_monitor_interval             => xml_escape(maybe_unmangle($cfg->{'vlx2mqtt.event_monitor_interval'} || '60')),
     event_stale_warn_seconds            => xml_escape(maybe_unmangle($cfg->{'vlx2mqtt.event_stale_warn_seconds'} || '900')),
+    status_refresh_interval             => xml_escape(maybe_unmangle($cfg->{'vlx2mqtt.status_refresh_interval'} || '300')),
     ICON_SRC                            => xml_escape(get_plugin_icon(128) || '/system/images/icons/vlx2mqtt/icon.svg'),
 );
 

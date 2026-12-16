@@ -50,7 +50,7 @@
 
 ### Event-driven positions
 
-VLX2MQTT intentionally keeps position and movement updates event-driven via the KLF / pyvlx callback path. There is no permanent position polling in the normal runtime path.
+VLX2MQTT intentionally keeps position and movement updates event-driven via the KLF / pyvlx callback path. There is no permanent position polling in the normal runtime path. As a safety net, node states are additionally re-read every `status_refresh_interval` seconds (moving devices are skipped), so missed notifications are eventually reconciled without continuous polling.
 
 ### No interpolation
 
@@ -133,6 +133,8 @@ event_monitor_interval = 60
 event_stale_warn_seconds = 900
 # Reconnect KLF session after this many seconds without any node update (0 = disabled)
 klf_reconnect_stale_seconds = 3600
+# Periodically re-read node states from the KLF (seconds, 0 = disabled)
+status_refresh_interval = 300
 
 # Recovery / Power-Cycle
 external_recovery_enabled = false
@@ -184,6 +186,7 @@ preventive_recovery_hours = 0
 | `runtime_recovery_command_weight` | Weight of failed movement commands in recovery counting (default 2) |
 | `runtime_recovery_rain_weight` | Weight of failed rain reads in recovery counting (default 1) |
 | `klf_reconnect_stale_seconds` | Rebuild the KLF session after this many seconds without a node update (`0` = disabled, default 3600); reconnects also happen after external recovery and after repeated runtime failures |
+| `status_refresh_interval` | Periodically re-read node states from the KLF in seconds (default `300`, `0` = disabled, minimum `30`); moving devices are skipped |
 
 ## Web interface
 
@@ -194,7 +197,7 @@ The LoxBerry web interface provides:
 - topic identifier selection
 - rain polling settings including `rain_read_timeout` and recovery skip
 - recovery settings
-- event monitor diagnostics
+- event monitor diagnostics incl. status refresh interval
 - service actions: Restart, Stop, Show log, Plugin logs
 - Loxone Config export
 

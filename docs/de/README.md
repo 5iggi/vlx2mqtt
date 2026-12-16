@@ -50,7 +50,7 @@
 
 ### Eventbasierte Positionen
 
-VLX2MQTT hält Positions- und Bewegungsupdates bewusst eventbasiert über den KLF-/pyvlx-Callback-Pfad. Es gibt im normalen Laufzeitpfad kein permanentes Positions-Polling.
+VLX2MQTT hält Positions- und Bewegungsupdates bewusst eventbasiert über den KLF-/pyvlx-Callback-Pfad. Es gibt im normalen Laufzeitpfad kein permanentes Positions-Polling. Als Sicherheitsnetz werden Node-Zustände zusätzlich alle `status_refresh_interval` Sekunden neu gelesen (fahrende Geräte werden übersprungen), sodass verpasste Meldungen ohne Dauer-Polling nachträglich abgeglichen werden.
 
 ### Keine Interpolation
 
@@ -133,6 +133,8 @@ event_monitor_interval = 60
 event_stale_warn_seconds = 900
 # Reconnect KLF session after this many seconds without any node update (0 = disabled)
 klf_reconnect_stale_seconds = 3600
+# Periodically re-read node states from the KLF (seconds, 0 = disabled)
+status_refresh_interval = 300
 
 # Recovery / Power-Cycle
 external_recovery_enabled = false
@@ -184,6 +186,7 @@ preventive_recovery_hours = 0
 | `runtime_recovery_command_weight` | Gewichtung fehlgeschlagener Fahrbefehle für die Recovery-Zählung (Standard 2) |
 | `runtime_recovery_rain_weight` | Gewichtung fehlgeschlagener Regen-Abfragen für die Recovery-Zählung (Standard 1) |
 | `klf_reconnect_stale_seconds` | KLF-Session nach so vielen Sekunden ohne Node-Update neu aufbauen (`0` = deaktiviert, Standard 3600); Reconnects erfolgen außerdem nach externer Recovery und bei wiederholten Laufzeitfehlern |
+| `status_refresh_interval` | Node-Zustände periodisch aus der KLF neu lesen in Sekunden (Standard `300`, `0` = deaktiviert, Minimum `30`); fahrende Geräte werden übersprungen |
 
 ## Weboberfläche
 
@@ -194,7 +197,7 @@ Die LoxBerry-Weboberfläche bietet:
 - Topic-Identifier-Auswahl
 - Regen-Polling-Einstellungen inkl. `rain_read_timeout` und Recovery-Skip
 - Recovery-Einstellungen
-- Event-Monitor-Diagnose
+- Event-Monitor-Diagnose inkl. Status-Refresh-Intervall
 - Servicefunktionen: Restart, Stop, Log anzeigen, Plugin-Logs
 - Loxone Config Export
 

@@ -132,6 +132,7 @@ publish_rain_raw_limit = false
 event_monitor_interval = 60
 event_stale_warn_seconds = 900
 klf_reconnect_stale_seconds = 3600
+status_refresh_interval = 300
 
 # Recovery / Power-Cycle
 external_recovery_enabled = false

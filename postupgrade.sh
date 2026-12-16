@@ -162,6 +162,7 @@ if [ -f "$CFGFILE" ]; then
     ensure_ini_key "$CFGFILE" "event_monitor_interval" "60" || { echo "<ERROR> Failed to migrate config key event_monitor_interval"; exit 2; }
     ensure_ini_key "$CFGFILE" "event_stale_warn_seconds" "900" || { echo "<ERROR> Failed to migrate config key event_stale_warn_seconds"; exit 2; }
     ensure_ini_key "$CFGFILE" "klf_reconnect_stale_seconds" "3600" || { echo "<ERROR> Failed to migrate config key klf_reconnect_stale_seconds"; exit 2; }
+    ensure_ini_key "$CFGFILE" "status_refresh_interval" "300" || { echo "<ERROR> Failed to migrate config key status_refresh_interval"; exit 2; }
     ensure_ini_key "$CFGFILE" "runtime_recovery_command_weight" "2" || { echo "<ERROR> Failed to migrate config key runtime_recovery_command_weight"; exit 2; }
     ensure_ini_key "$CFGFILE" "runtime_recovery_rain_weight" "1" || { echo "<ERROR> Failed to migrate config key runtime_recovery_rain_weight"; exit 2; }
     ensure_ini_key "$CFGFILE" "external_recovery_enabled" "false" || { echo "<ERROR> Failed to migrate config key external_recovery_enabled"; exit 2; }
