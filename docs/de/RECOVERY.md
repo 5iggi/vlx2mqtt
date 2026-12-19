@@ -97,6 +97,10 @@ Mit `preventive_recovery_hours > 0` (und `external_recovery_enabled = true`) for
 
 Wenn `rain_skip_during_recovery = true` gesetzt ist, wird Rain-Polling während `requested` oder `waiting` pausiert. Dadurch werden unnötige KLF-Zugriffe während einer bekannten Störung reduziert.
 
+## Verbindungsaufbau und Beenden
+
+Verbindungsaufbau und API-Aufrufe werden einer konkreten Sitzung zugeordnet. Verspätete Transport- und Heartbeat-Ergebnisse können eine neue Verbindung nicht beeinflussen. Beim regulären Beenden werden wartende API-/MQTT-Aufgaben beendet und der Statusmonitor mit begrenzter Wartezeit abgeschaltet. Der Verbindungsabbau fordert keinen KLF-Neustart an.
+
 ---
 
 <p align="center">

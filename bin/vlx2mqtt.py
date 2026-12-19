@@ -7,7 +7,6 @@ vlx2mqtt.py
 import configparser
 import concurrent.futures
 import asyncio
-import inspect
 import json
 import math
 import logging
@@ -23,6 +22,7 @@ from typing import Any, Optional
 
 import paho.mqtt.client as mqtt
 from pyvlx import OpeningDevice, PyVLX
+from klf_connection import ManagedPyVLX
 from pyvlx.exception import PyVLXException
 
 try:
@@ -96,7 +96,6 @@ def apply_pyvlx_patch():
         logging.exception(
             "Failed to apply pyvlx patch - bridge continues with upstream payload builder (degraded)"
         )
-
 
 
 # ============================================================
@@ -874,8 +873,9 @@ async def read_rain_state(node) -> tuple[Optional[bool], Optional[int]]:
         try:
             if delay > 0:
                 await asyncio.sleep(delay)
+            connection_token = capture_klf_connection()
             result = await asyncio.wait_for(_read_once(), timeout=rain_timeout)
-            note_klf_runtime_success(f"rain_state:{node_name}")
+            note_klf_runtime_success(f"rain_state:{node_name}", connection_token)
             return result
         except Exception as exc:  # PyVLXException included - single handler
             last_exc = exc
@@ -897,7 +897,6 @@ async def read_rain_state(node) -> tuple[Optional[bool], Optional[int]]:
         logging.warning("read_rain_state failed for %s: %s", node_name, _compact_exception_text(last_exc))
         note_klf_runtime_failure(last_exc, f"rain_state:{node_name}")
     return None, None
-
 
 
 # ============================================================
@@ -1188,6 +1187,9 @@ RECOVERY_WAITING = False
 RECOVERY_WAITING_REASON = None
 RECOVERY_WAITING_UNTIL = None
 MAIN_LOOP = None
+SHUTDOWN_REQUESTED = False
+BRIDGE_COMMAND_TASKS = set()
+KLF_SESSION_ACTIVE = False
 LAST_PUBLISHED = {}
 STATE_LOCK = threading.RLock()
 MQTT_LOCK = threading.RLock()
@@ -1411,7 +1413,7 @@ def submit_coro_from_thread(coro, description: str = ""):
     """
     global MAIN_LOOP
 
-    if MAIN_LOOP is None or MAIN_LOOP.is_closed():
+    if SHUTDOWN_REQUESTED or MAIN_LOOP is None or MAIN_LOOP.is_closed():
         logging.error(
             "submit_coro_from_thread: no running MAIN_LOOP for %s",
             description or coro,
@@ -1422,7 +1424,22 @@ def submit_coro_from_thread(coro, description: str = ""):
             pass
         return None
 
-    future = asyncio.run_coroutine_threadsafe(coro, MAIN_LOOP)
+    async def _run_on_main_loop():
+        task = asyncio.current_task()
+        BRIDGE_COMMAND_TASKS.add(task)
+        try:
+            if SHUTDOWN_REQUESTED:
+                coro.close()
+                raise asyncio.CancelledError
+            connection_token = capture_klf_connection()
+            result = await coro
+            cmd, label = _parse_description(description)
+            if cmd in ("OPEN", "CLOSE", "STOP"):
+                note_klf_runtime_success(f"command:{label}:{cmd}", connection_token)
+            return result
+        finally:
+            BRIDGE_COMMAND_TASKS.discard(task)
+
 
     def _parse_description(desc: str):
         """
@@ -1467,8 +1484,6 @@ def submit_coro_from_thread(coro, description: str = ""):
             return f"{label} command ok: CLOSE"
         if cmd == "STOP":
             return f"{label} command ok: STOP"
-        # SET_POSITION intentionally omitted: safe_set_position() already
-        # logs its own success/failure (and returns False instead of raising).
 
         return None
 
@@ -1476,9 +1491,6 @@ def submit_coro_from_thread(coro, description: str = ""):
         try:
             fut.result()
             cmd, label = _parse_description(description)
-
-            if cmd in ("OPEN", "CLOSE", "STOP"):
-                note_klf_runtime_success(f"command:{label}:{cmd}")
 
             if not CFG.get("verbose", False):
                 success_msg = _compact_success_from_description(description)
@@ -1498,6 +1510,7 @@ def submit_coro_from_thread(coro, description: str = ""):
             else:
                 logging.error(_compact_error_from_description(description))
 
+    future = asyncio.run_coroutine_threadsafe(_run_on_main_loop(), MAIN_LOOP)
     future.add_done_callback(_done_callback)
     return future
 
@@ -1509,7 +1522,6 @@ def submit_coro_from_thread(coro, description: str = ""):
 # (duplicate publish_bridge_status removed - live version below)
 
 # (duplicate publish_recovery_status removed - live version below)
-
 
 
 # ============================================================
@@ -1800,6 +1812,8 @@ def request_external_recovery(reason: str):
     global RECOVERY_REQUESTED, RECOVERY_REASON, LAST_EXTERNAL_RECOVERY_TS, WAIT_UNTIL_AFTER_RECOVERY, SERVICE_DETAIL
     global RECOVERY_WAITING, RECOVERY_WAITING_REASON, RECOVERY_WAITING_UNTIL
 
+    if pyvlx is not None:
+        pyvlx.invalidate_queued_commands()
     now = time.time()
     RECOVERY_WAITING = False
     RECOVERY_WAITING_REASON = None
@@ -1851,21 +1865,28 @@ def clear_external_recovery(clear_reason: str = ""):
     publish_bridge_status()
 
 
+def external_recovery_grace_active():
+    return (RECOVERY_REQUESTED and WAIT_UNTIL_AFTER_RECOVERY is not None
+            and time.time() < WAIT_UNTIL_AFTER_RECOVERY)
+
+
 def request_klf_reconnect(reason: str = ""):
     """Ask the main session supervisor to rebuild the KLF connection."""
     ev = RECONNECT_EVENT
-    if ev is None:
+    if not KLF_SESSION_ACTIVE or ev is None:
         return
     if not ev.is_set():
         logging.warning("KLF reconnect requested: %s", reason or "unspecified")
         ev.set()
 
 
-def note_klf_runtime_success(context: str = ""):
+def note_klf_runtime_success(context: str = "", connection_token=None):
     """Marks a successful runtime KLF operation."""
     global KLF_STATE, LAST_KLF_ERROR, LAST_KLF_OK_TS, KLF_REFUSED_COUNT, SERVICE_DETAIL
     global RECOVERY_WAITING, RECOVERY_WAITING_REASON, RECOVERY_WAITING_UNTIL
 
+    if (RECONNECT_EVENT is not None and RECONNECT_EVENT.is_set()) or not klf_connection_is_current(connection_token):
+        return
     changed = False
     if KLF_STATE != "klf_connected":
         KLF_STATE = "klf_connected"
@@ -1934,6 +1955,8 @@ def set_external_recovery_waiting(reason: str, remaining_s: float, context: str 
 
 def note_klf_runtime_failure(exc: Exception, context: str = "runtime"):
     global LAST_KLF_ERROR, KLF_STATE, KLF_REFUSED_COUNT, SERVICE_STATE, SERVICE_DETAIL
+    if "command not sent" in str(exc):
+        return
     klf_state, err_text = classify_klf_error(exc)
     # Keep klf_auth_failed (wrong password) etc. as-is: a power-cycle cannot
     # fix credentials, and such states must not count toward recovery.
@@ -2075,7 +2098,7 @@ def _mqtt_on_message_locked(client, userdata, msg):
         return
 
     logging.info("MQTT set received topic=%s payload=%s", _one_line(topic), _one_line(payload))
-    
+
     rel = topic[len(root) + 1:]
     parts = rel.split("/")
 
@@ -2273,87 +2296,10 @@ mqttc.on_disconnect = mqtt_on_disconnect
 # KLF / pyvlx cleanup helpers
 # ============================================================
 
-async def _await_if_needed(result, timeout: float = 3.0):
-    if hasattr(result, "__await__"):
-        return await asyncio.wait_for(result, timeout=timeout)
-    return result
 
-
-async def _call_optional_method(obj, method_name: str, *args, timeout: float = 3.0, **kwargs):
-    if obj is None:
-        return False
-    method = getattr(obj, method_name, None)
-    if not callable(method):
-        return False
-    try:
-        # Decide by signature binding (not by catching TypeError from the
-        # method body, which would double-invoke side effects).
-        call_args, call_kwargs = args, kwargs
-        try:
-            inspect.signature(method).bind(*args, **kwargs)
-        except TypeError:
-            try:
-                inspect.signature(method).bind()
-                call_args, call_kwargs = (), {}
-            except Exception:
-                return False
-        except ValueError:
-            pass  # no signature available - fall through with original args
-        result = method(*call_args, **call_kwargs)
-        await _await_if_needed(result, timeout=timeout)
-        return True
-    except Exception:
-        logging.debug("pyvlx cleanup: %s.%s failed", type(obj).__name__, method_name, exc_info=True)
-        return False
-
-
-async def cancel_pyvlx_heartbeat_tasks(reason: str = "") -> None:
-    current = asyncio.current_task()
-    tasks_to_cancel = []
-    for task in asyncio.all_tasks():
-        if task is current or task.done():
-            continue
-        try:
-            coro = task.get_coro()
-            qualname = getattr(coro, "__qualname__", "") or getattr(getattr(coro, "cr_code", None), "co_qualname", "")
-        except Exception:
-            qualname = ""
-        if "Heartbeat.loop" in str(qualname):
-            tasks_to_cancel.append(task)
-    if tasks_to_cancel:
-        logging.debug(
-            "pyvlx cleanup: cancelling %d heartbeat task(s)%s",
-            len(tasks_to_cancel),
-            f" ({reason})" if reason else "",
-        )
-        for task in tasks_to_cancel:
-            task.cancel()
-        await asyncio.gather(*tasks_to_cancel, return_exceptions=True)
-
-
-async def cleanup_pyvlx_instance(instance, reason: str = "") -> None:
-    """Best-effort cleanup after failed KLF connect without active API calls."""
-    if instance is None:
-        await cancel_pyvlx_heartbeat_tasks(reason)
-        return
-    logging.debug("pyvlx cleanup: start%s", f" ({reason})" if reason else "")
-    conn = getattr(instance, "connection", None)
-
-    # Important: do not call PyVLX.disconnect() here, because it may try to send
-    # GW_HOUSE_STATUS_MONITOR_DISABLE_REQ and can create another hanging connect.
-    await _call_optional_method(conn, "disconnect", notify_callbacks=False)
-    await _call_optional_method(conn, "close")
-
-    try:
-        transport = getattr(conn, "transport", None)
-        if transport is not None and callable(getattr(transport, "close", None)):
-            transport.close()
-    except Exception:
-        logging.debug("pyvlx cleanup: transport close failed", exc_info=True)
-
-    await cancel_pyvlx_heartbeat_tasks(reason)
-    await asyncio.sleep(0)
-    logging.debug("pyvlx cleanup: done%s", f" ({reason})" if reason else "")
+async def cleanup_pyvlx_instance(instance, reason=""):
+    if instance is not None:
+        await instance.aclose(clean=reason in ("shutdown", "session end"))
 
 
 # ============================================================
@@ -2361,26 +2307,10 @@ async def cleanup_pyvlx_instance(instance, reason: str = "") -> None:
 # ============================================================
 
 def _create_pyvlx_client():
-    """Create PyVLX client with heartbeat state-loading disabled if supported.
-
-    Newer pyvlx versions poll every node every 30 s from their heartbeat.
-    This bridge does its own gentler periodic refresh (status_refresh_task),
-    so the heartbeat's all-state polling is turned off where the option
-    exists to avoid double traffic on the KLF200 (Blind/DualRollerShutter
-    may still be polled by the heartbeat itself). The keep-alive GetState
-    part of the heartbeat remains active in all versions.
-    """
-    try:
-        params = inspect.signature(PyVLX.__init__).parameters
-    except Exception:
-        params = {}
-    if "heartbeat_load_all_states" in params:
-        return PyVLX(
-            host=CFG["klf_host"],
-            password=CFG["klf_pw"],
-            heartbeat_load_all_states=False,
-        )
-    return PyVLX(host=CFG["klf_host"], password=CFG["klf_pw"])
+    return ManagedPyVLX(host=CFG["klf_host"], password=CFG["klf_pw"],
+                        heartbeat_load_all_states=False, on_connection=on_klf_connection_state,
+                        connection_allowed=lambda: not external_recovery_grace_active(),
+                        setup_timeout=CFG["connect_timeout"])
 
 
 async def connect_pyvlx(stop_event: asyncio.Event):
@@ -2409,7 +2339,7 @@ async def connect_pyvlx(stop_event: asyncio.Event):
                 continue
             else:
                 WAIT_UNTIL_AFTER_RECOVERY = None
-                
+
         if stop_event.is_set():
             logging.info("connect_pyvlx aborted by stop request")
             return False
@@ -2452,7 +2382,7 @@ async def connect_pyvlx(stop_event: asyncio.Event):
             klf_state, err_text = classify_klf_error(e)
             KLF_STATE = klf_state
             LAST_KLF_ERROR = err_text
-            
+
             if klf_state in KLF_RECOVERY_TRIGGER_STATES:
                 KLF_REFUSED_COUNT += 1
             else:
@@ -2724,6 +2654,7 @@ async def status_refresh_task():
 
                 old_pos = parse_position(node)
                 try:
+                    connection_token = capture_klf_connection()
                     _refresh_ok = await asyncio.wait_for(
                         _refresh_node_status(node),
                         timeout=max(5.0, float(CFG.get("rain_read_timeout", 15.0) or 15.0)),
@@ -2735,6 +2666,8 @@ async def status_refresh_task():
                         _compact_exception_text(exc),
                     )
                     continue
+                if not klf_connection_is_current(connection_token):
+                    continue
                 if not _refresh_ok:
                     # pyvlx swallows its internal timeout - without an actual
                     # response we must not fake freshness.
@@ -2744,6 +2677,7 @@ async def status_refresh_task():
                     )
                     continue
 
+                note_klf_runtime_success("status_refresh", connection_token)
                 # Successful KLF response = alive + fresh state, even if the
                 # response frame was consumed without a device callback.
                 with STATE_LOCK:
@@ -3281,7 +3215,6 @@ async def _on_node_update_locked(node):
         logging.exception("on_node_update")
 
 
-
 # ============================================================
 # Commands
 # ============================================================
@@ -3295,8 +3228,9 @@ async def safe_set_position(device, value: int, name: str, st: dict):
 
     last_exc: Optional[Exception] = None
     try:
+        connection_token = capture_klf_connection()
         await device.set_position(v, wait_for_completion=False)
-        note_klf_runtime_success(f"command:{node_label}:set_position")
+        note_klf_runtime_success(f"command:{node_label}:set_position", connection_token)
         if CFG.get("verbose", False):
             logging.debug("safe_set_position ok for %s: requested=%s device=%s", node_label, value, v)
         else:
@@ -3309,16 +3243,25 @@ async def safe_set_position(device, value: int, name: str, st: dict):
         else:
             logging.error("%s command failed: set_position %s", node_label, value)
 
+    # A timeout or connection failure can leave the original operation uncertain.
+    # Do not turn it into an automatic OPEN/CLOSE retry, including during recovery.
+    if isinstance(last_exc, (PyVLXException, OSError, asyncio.TimeoutError)):
+        note_klf_runtime_failure(last_exc, f"command:{node_label}:set_position:{value}")
+        mqtt_publish(f"{CFG['root_topic']}/{name}/set/ack", f"ERROR:{value}", qos=1, retain=False)
+        return False
+
     try:
         if value == 0:
+            connection_token = capture_klf_connection()
             await device.open(wait_for_completion=False)
-            note_klf_runtime_success(f"command:{node_label}:OPEN")
+            note_klf_runtime_success(f"command:{node_label}:OPEN", connection_token)
             if not CFG.get("verbose", False):
                 logging.info("%s command ok: OPEN", node_label)
             return True
         if value == 100:
+            connection_token = capture_klf_connection()
             await device.close(wait_for_completion=False)
-            note_klf_runtime_success(f"command:{node_label}:CLOSE")
+            note_klf_runtime_success(f"command:{node_label}:CLOSE", connection_token)
             if not CFG.get("verbose", False):
                 logging.info("%s command ok: CLOSE", node_label)
             return True
@@ -3619,7 +3562,7 @@ async def _run_klf_session(stop_event: asyncio.Event, reconnect_event: asyncio.E
 
     Returns True when the session ended and the caller should reconnect.
     """
-    global pyvlx, KLF_STATE
+    global pyvlx, KLF_STATE, KLF_SESSION_ACTIVE
 
     ok = await connect_pyvlx(stop_event)
     if not ok:
@@ -3635,6 +3578,7 @@ async def _run_klf_session(stop_event: asyncio.Event, reconnect_event: asyncio.E
 
     _reset_node_update_timestamps()
 
+    KLF_SESSION_ACTIVE = True
     tasks = [
         asyncio.create_task(publish_initial_snapshot()),
         asyncio.create_task(publish_health_task()),
@@ -3651,6 +3595,12 @@ async def _run_klf_session(stop_event: asyncio.Event, reconnect_event: asyncio.E
         while not stop_event.is_set() and not reconnect_event.is_set():
             await asyncio.sleep(0.5)
     finally:
+        KLF_SESSION_ACTIVE = False
+        if stop_event.is_set():
+            request_shutdown(stop_event)
+        elif pyvlx is not None:
+            pyvlx.begin_shutdown()
+        await cancel_bridge_commands()
         for task in tasks:
             task.cancel()
         try:
@@ -3660,7 +3610,7 @@ async def _run_klf_session(stop_event: asyncio.Event, reconnect_event: asyncio.E
 
         # Disconnect pyvlx cleanly without rebooting the gateway
         try:
-            await cleanup_pyvlx_instance(pyvlx, "session end")
+            await cleanup_pyvlx_instance(pyvlx, "shutdown" if stop_event.is_set() else "session end")
             pyvlx = None
         except Exception:
             logging.debug("pyvlx cleanup at session end failed", exc_info=True)
@@ -3679,7 +3629,7 @@ async def _run_klf_session(stop_event: asyncio.Event, reconnect_event: asyncio.E
 async def main():
     global pyvlx
     global SERVICE_STATE, SERVICE_DETAIL, KLF_STATE
-    global MAIN_LOOP, RECONNECT_EVENT
+    global MAIN_LOOP, RECONNECT_EVENT, KLF_SESSION_ACTIVE, SHUTDOWN_REQUESTED
 
     SERVICE_STATE = "starting"
     SERVICE_DETAIL = "initializing"
@@ -3692,7 +3642,7 @@ async def main():
 
     for sig in (signal.SIGINT, signal.SIGTERM):
         try:
-            loop.add_signal_handler(sig, stop_event.set)
+            loop.add_signal_handler(sig, request_shutdown, stop_event)
         except NotImplementedError:
             pass
 
@@ -3730,6 +3680,7 @@ async def main():
                 # Contain session failures: log, brief backoff, reconnect
                 # instead of exiting the whole daemon (systemd would
                 # otherwise restart it after RestartSec anyway).
+                KLF_SESSION_ACTIVE = False
                 logging.exception("KLF session failed with unexpected error - reconnecting")
                 KLF_STATE = "klf_disconnected"
                 # The session's own cleanup only covers the post-task segment;
@@ -3773,6 +3724,11 @@ async def main():
         clear_external_recovery()
 
     finally:
+        SHUTDOWN_REQUESTED = True
+        await cancel_bridge_commands()
+        if pyvlx is not None:
+            await cleanup_pyvlx_instance(pyvlx, "shutdown" if stop_event.is_set() else "session exception")
+            pyvlx = None
         # Session tasks and the pyvlx instance are cleaned up by
         # _run_klf_session() when the session ends.
         try:
@@ -3795,6 +3751,53 @@ async def main():
             mqttc.loop_stop()
         except Exception:
             pass
+
+
+def capture_klf_connection():
+    """Identify the socket and setup/recovery generation owning an operation."""
+    gateway = pyvlx
+    if gateway is None or not gateway.connection.connected:
+        return None
+    return (gateway, gateway.connection.transport,
+            gateway._connection_generation, gateway._recovery_generation)
+
+
+def klf_connection_is_current(token, allow_recovering=False):
+    if token is None:
+        return False
+    gateway, transport, connection_generation, recovery_generation = token
+    return (gateway is pyvlx and gateway.connection.connected
+            and gateway.connection.transport is transport
+            and gateway._connection_generation == connection_generation
+            and gateway._recovery_generation == recovery_generation
+            and not gateway._closing)
+
+
+def request_shutdown(stop_event):
+    global SHUTDOWN_REQUESTED
+    SHUTDOWN_REQUESTED = True
+    if pyvlx is not None:
+        pyvlx.begin_shutdown()
+    stop_event.set()
+
+
+async def cancel_bridge_commands():
+    tasks = {task for task in BRIDGE_COMMAND_TASKS if task is not asyncio.current_task() and not task.done()}
+    for task in tasks:
+        task.cancel()
+    if tasks:
+        _, pending = await asyncio.wait(tasks, timeout=3)
+        if pending:
+            logging.warning("Shutdown: %d command tasks did not stop in time", len(pending))
+
+
+def on_klf_connection_state(connected, error):
+    global KLF_STATE, LAST_KLF_ERROR
+    if connected:
+        note_klf_runtime_success("connection", capture_klf_connection())
+    elif error != "KLF reconnecting" and KLF_SESSION_ACTIVE:
+        note_klf_runtime_failure(PyVLXException(error), "connection")
+        request_klf_reconnect(error)
 
 
 if __name__ == "__main__":

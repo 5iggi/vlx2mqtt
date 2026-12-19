@@ -97,6 +97,10 @@ With `preventive_recovery_hours > 0` (and `external_recovery_enabled = true`), V
 
 If `rain_skip_during_recovery = true` is set, rain polling is paused while recovery is `requested` or `waiting`. This reduces unnecessary KLF access during a known fault.
 
+## Connection setup and shutdown
+
+Connection setup and API operations belong to a specific session. Late transport and heartbeat results cannot affect its replacement. Regular shutdown cancels queued API/MQTT operations and disables the house status monitor with bounded waits. Cleanup never requests a gateway reboot.
+
 ---
 
 <p align="center">
