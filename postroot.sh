@@ -43,7 +43,7 @@ fi
 echo "<INFO> Installing Python dependencies into virtual environment"
 # Bounded versions (no unbounded --upgrade of pip/pyvlx/paho-mqtt as root):
 # upstream breaking releases must not silently break working installs.
-"$VENV/bin/python3" -m pip install --disable-pip-version-check --upgrade "pyvlx>=0.2.19,<0.3" "paho-mqtt>=1.6.1,<3.0" || {
+"$VENV/bin/python3" -m pip install --disable-pip-version-check --upgrade "pyvlx==0.2.36" "paho-mqtt>=1.6.1,<3.0" || {
   echo "<ERROR> Failed to install Python dependencies."
   exit 2
 }
@@ -90,6 +90,7 @@ Environment=PYTHONUNBUFFERED=1
 ExecStart="$PBIN/vlx2mqtt_daemon.pl" "$VENV/bin/python3" "$PBIN/vlx2mqtt.py" "$PCONFIG/vlx2mqtt.cfg"
 Restart=always
 RestartSec=10
+TimeoutStopSec=30
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=full
