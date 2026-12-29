@@ -114,7 +114,14 @@ RESTORED=0
 if [ -n "$RESTORE_SRC" ]; then
     echo "<INFO> Restoring config folder from backup $RESTORE_SRC"
     mkdir -p "$PCONFIG"
-    cp -a "$RESTORE_SRC/." "$PCONFIG/"
+    # The example belongs to the new package, not the administrator backup.
+    (
+        shopt -s dotglob nullglob
+        for config_entry in "$RESTORE_SRC"/*; do
+            [ "${config_entry##*/}" = "vlx2mqtt_example.cfg" ] && continue
+            cp -a "$config_entry" "$PCONFIG/" || exit 2
+        done
+    )
     if [ $? -ne 0 ]; then
         echo "<ERROR> Failed to restore config folder to $PCONFIG"
         # Preserve a 0600 copy next to the live config for manual recovery
