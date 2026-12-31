@@ -20,10 +20,10 @@ case "$PTEMPDIR" in
   ""|*/*|*..*) PTEMPDIR="" ;;
 esac
 
-PBIN=${LBPBIN:-/opt/loxberry/bin/plugins}/$PDIR
-PCONFIG=${LBPCONFIG:-/opt/loxberry/config/plugins}/$PDIR
-PDATA=${LBPDATA:-/opt/loxberry/data/plugins}/$PDIR
-PLOGS=${LBPLOG:-/opt/loxberry/log/plugins}/$PDIR
+PBIN=${LBPBIN:-REPLACELBHOMEDIR/bin/plugins}/$PDIR
+PCONFIG=${LBPCONFIG:-REPLACELBHOMEDIR/config/plugins}/$PDIR
+PDATA=${LBPDATA:-REPLACELBHOMEDIR/data/plugins}/$PDIR
+PLOGS=${LBPLOG:-REPLACELBHOMEDIR/log/plugins}/$PDIR
 
 echo "<INFO> vlx2mqtt POSTINSTALL - PDIR=$PDIR PVERSION=$PVERSION"
 
@@ -93,7 +93,7 @@ if [ ! -f "$CFGFILE" ]; then
     }
     echo "<OK> Created default config from bundled vlx2mqtt_example.cfg"
   else
-    cat > "$CFGFILE.tmp.$$" <<'EOF'
+    cat > "$CFGFILE.tmp.$$" <<EOF
 [vlx2mqtt]
 
 # KLF200
@@ -119,7 +119,7 @@ connect_timeout = 30.0
 moving_timeout = 60.0
 backoff_max = 30.0
 verbose = false
-logfile = /opt/loxberry/log/plugins/vlx2mqtt/vlx2mqtt.log
+logfile = $PLOGS/vlx2mqtt.log
 log_max_bytes = 5242880
 log_backup_count = 5
 topic_identifier = name

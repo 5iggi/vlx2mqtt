@@ -12,8 +12,8 @@
 # Plugin-Logs page. Cleanup of legacy DB rows is best-effort.
 
 PLUGIN="vlx2mqtt"
-LBHOMEDIR="${LBHOMEDIR:-/opt/loxberry}"
-LBPLOG="${LBPLOG:-/opt/loxberry/log/plugins}"
+LBHOMEDIR="${LBHOMEDIR:-REPLACELBHOMEDIR}"
+LBPLOG="${LBPLOG:-REPLACELBHOMEDIR/log/plugins}"
 LOGDIR_PLUGIN="$LBPLOG/$PLUGIN"
 FILENAME="$LOGDIR_PLUGIN/vlx2mqtt.log"
 

@@ -31,7 +31,7 @@ sub vlx_lb_log_start {
     my ($name, $title) = @_;
     return if !$vlx_lb_log_available;
     eval {
-        my $logdir = $lbplogdir || '/opt/loxberry/log/plugins/vlx2mqtt';
+        my $logdir = $lbplogdir || ($ENV{LBPLOG} // 'REPLACELBHOMEDIR/log/plugins') . '/vlx2mqtt';
         my $pkg = $lbpplugindir || 'vlx2mqtt';
         my $log = LoxBerry::Log->new(
             name    => $name || 'Admin-UI',
@@ -72,10 +72,12 @@ sub vlx_lb_log_end {
 my $cgi          = CGI->new;
 my $ajax         = $cgi->param('ajax') // '';
 my $download     = $cgi->param('download') // '';
-my $config_file  = '/opt/loxberry/config/plugins/vlx2mqtt/vlx2mqtt.cfg';
+my $config_file  = ($ENV{LBPCONFIG} // 'REPLACELBHOMEDIR/config/plugins') . '/vlx2mqtt/vlx2mqtt.cfg';
 my $service_name = 'vlx2mqtt.service';
-my $default_logfile = '/opt/loxberry/log/plugins/vlx2mqtt/vlx2mqtt.log';
+my $default_logfile = ($ENV{LBPLOG} // 'REPLACELBHOMEDIR/log/plugins') . '/vlx2mqtt/vlx2mqtt.log';
 my $css_version = '1050';
+my $log_base = $ENV{LBPLOG} // 'REPLACELBHOMEDIR/log/plugins';
+my $log_root = ($ENV{LBHOMEDIR} // 'REPLACELBHOMEDIR') . '/log';
 
 my %DEFAULTS = (
     'vlx2mqtt.klf_host'                    => 'VELUX-KLF.fritz.box',
@@ -173,9 +175,9 @@ sub ensure_daemon_log_file {
     my ($cfg) = @_;
     my $logfile = vlx_trim($cfg->{'vlx2mqtt.logfile'} || $default_logfile);
 
-    # The log viewer expects a path below /opt/loxberry/log.
+    # The log viewer expects a path below the LoxBerry log root.
     # If a custom path points somewhere else, fall back to the plugin default.
-    if ($logfile !~ m{^/opt/loxberry/log/plugins/vlx2mqtt/}
+    if ($logfile !~ m{^$log_base/vlx2mqtt/}
         || $logfile =~ m{(?:^|/)\.\.(?:/|$)}
         || $logfile =~ m{\\}) {
         $logfile = $default_logfile;
@@ -200,7 +202,7 @@ sub ensure_daemon_log_file {
 
 sub logfile_relative_to_logroot {
     my ($logfile) = @_;
-    $logfile =~ s{^/opt/loxberry/log/}{};
+    $logfile =~ s{^\Q$log_root\E/}{};
     return $logfile;
 }
 my $cfg_load_failed = 0;
@@ -772,7 +774,7 @@ sub validate_config {
 
     my $logfile = $cfg->{'vlx2mqtt.logfile'} // '';
     return 'CFG.INVALID_LOGFILE'
-        if $logfile !~ m{^/opt/loxberry/log/plugins/vlx2mqtt/[A-Za-z0-9_\-./]+\.log$}
+        if $logfile !~ m{^$log_base/vlx2mqtt/[A-Za-z0-9_\-./]+\.log$}
             || $logfile =~ m{(?:^|/)\.\.(?:/|$)};
 
     my $rectopic = $cfg->{'vlx2mqtt.external_recovery_topic'} // '';

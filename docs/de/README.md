@@ -44,7 +44,7 @@
 - automatischer KLF-Reconnect (nach Recovery, bei wiederholten Laufzeitfehlern oder langer Funkstille)
 - optionales MQTT-TLS für nicht-lokale Broker
 - Loxone Config Export für Virtual UDP Inputs und Virtual Outputs
-- systemd-Dienst unter LoxBerry (gehärtete Unit, Updates erhalten deine Konfiguration)
+- systemd-Dienst unter LoxBerry (gehärtete Unit, Updates erhalten die vorhandene Konfiguration)
 
 ## Design-Entscheidungen
 
@@ -63,7 +63,7 @@ VLX2MQTT interpoliert Bewegungen bewusst nicht, weil die vom KLF gelieferten Res
 - MQTT-Broker
 - Netzwerkzugriff zwischen LoxBerry und KLF200
 - Python 3 mit `python3-venv` (wird vom Installer geprüft)
-- Internetzugriff auf PyPI beim Installieren/Aktualisieren (der Installer installiert `pyvlx>=0.2.19,<0.3` und `paho-mqtt>=1.6.1,<3.0` in eine plugin-eigene venv)
+- Internetzugriff auf PyPI beim Installieren/Aktualisieren (der Installer installiert `pyvlx==0.2.36` und `paho-mqtt>=1.6.1,<3.0` in eine plugin-eigene venv)
 
 ## Installation und Betrieb
 
@@ -79,7 +79,7 @@ Dienst neu starten:
 sudo systemctl restart vlx2mqtt.service
 ```
 
-Updates erhalten deine vorhandene Konfiguration: Vor einem Update wird der Config-Ordner neben der Logdatei (plus `/tmp`-Fallback) gesichert, danach wiederhergestellt und die Sicherungen wieder entfernt — es bleiben keine Credential-Kopien dauerhaft im Logordner.
+Bei Updates bleibt die vorhandene Konfiguration erhalten: Vor einem Update wird der Config-Ordner neben der Logdatei (plus `/tmp`-Fallback) gesichert, danach wiederhergestellt und die Sicherungen werden wieder entfernt — es bleiben keine Credential-Kopien dauerhaft im Logordner.
 
 ## Konfiguration
 
@@ -359,6 +359,59 @@ Der systemd-Dienst startet VLX2MQTT über einen kleinen Wrapper:
 Der Wrapper hält den Dienststart einheitlich und startet anschließend den Python-Daemon. Die Logregistrierung ist bewusst nicht an jeden Daemon-Start gekoppelt.
 
 Der direkte Daemon-Logviewer wird ohne `only=once` geöffnet, damit die Auto-Scroll-Funktion des LoxBerry Log Viewers erhalten bleibt.
+
+## KLF200 Verbindungsmanagement
+
+VLX2MQTT nutzt eine robuste Verbindungsverwaltung in `bin/klf_connection.py`, um die Verbindung zum KLF200-Gateway zuverlässig zu handhaben.
+
+### Architektur
+
+**SessionConnection** umhüllt den pyvlx TCP-Transport. Jeder Verbindungsversuch erhält ein einzigartiges Session-Token. Wird die Verbindung verloren, kann nur der Callback der *aktuellen* Session einen Disconnect auslösen — veraltete Callbacks aus abgebrochenen Versuchen werden stillschweigend ignoriert. Dies verhindert, dass ein verspätetes `connection_lost` eines alten Sockets eine frisch aufgebaute Verbindung abreisst.
+
+**ManagedPyVLX** erweitert pyvlx.PyVLX um mehrere Schutzmechanismen:
+
+| Mechanismus | Zweck |
+|---|---|
+| `_setup_lock` (`asyncio.Lock`) | Serialisiert parallele Verbindungsversuche — nur ein `ensure_connected()` läuft gleichzeitig. |
+| `_setup_owner` | Verfolgt, welcher Task das aktuelle Setup besitzt; andere Aufrufer warten oder erhalten `KLF connection changed`. |
+| `_connection_generation` | Wird beim Beginn eines neuen Verbindungsaufbaus vor dem eigentlichen `connect()` erhöht; veraltete Aufrufe werden abgewiesen. |
+| `_recovery_generation` | Wird durch `invalidate_queued_commands()` inkrementiert (bei externer Recovery und graceful Shutdown); alle ausstehenden Sendeerlaubnisse werden auf einmal ungültig. |
+| `_send_permissions` (`WeakKeyDictionary`) | Erteilt Sende-Rechte an den aktuellen Task/Generation; vor einem Reconnect in die Warteschlange gestellte Befehle werden mit `KLF connection changed while command was queued` abgewiesen. |
+| `_checked_pulse()` | Heartbeat-Wrapper, der Fehlschläge nur auf dem *aktuellen* Socket/Generation zählt. Nach 2 aufeinanderfolgenden Fehlern wird der Transport geschlossen und ein Reconnect ausgelöst. |
+| `begin_shutdown()` | Setzt `_closing = True`, inkrementiert `_recovery_generation` (macht alle queued Commands ungültig), bricht alle API-Tasks ab. |
+| `aclose(clean=True)` | Graceful Shutdown mit 15 s Zeitbudget: wartet auf offene API-Tasks (3 s), deaktiviert den KLF House-Status-Monitor (`clean`), stoppt Heartbeat, schliesst pyvlx-Transport. |
+
+### Verbindungsablauf
+
+1. **`connect_pyvlx()`** in `vlx2mqtt.py` ruft `ManagedPyVLX.ensure_connected()` mit exponentiellem Backoff auf (1 s → 2 s → 4 s … bis `backoff_max`).
+2. Falls `external_recovery_grace_active()` true ist, wartet der Connect-Loop bis zum Ablauf der Grace-Periode.
+3. Bei Verbindungsfehler wird der Fehler klassifiziert (`klf_connection_refused`, `klf_unreachable`, `klf_disconnected`, `klf_auth_failed`). Nur die ersten drei zählen auf `KLF_REFUSED_COUNT`.
+4. Wenn `KLF_REFUSED_COUNT >= external_recovery_threshold` und `external_recovery_enabled = true`, wird ein externer Power-Cycle angefordert (nach `external_recovery_cooldown`).
+5. Bei Erfolg wird `KLF_REFUSED_COUNT` zurückgesetzt, `clear_external_recovery()` aufgerufen, und der Session-Supervisor (`_run_klf_session`) startet die Hintergrund-Tasks.
+
+### Reconnect-Auslöser
+
+| Auslöser | Aktion |
+|---|---|
+| Transport geschlossen / Heartbeat zweimal fehlgeschlagen | `request_klf_reconnect()` → Session-Supervisor baut neu auf |
+| `event_stale_monitor_task`: kein Node-Update für `klf_reconnect_stale_seconds` (Standard 3600 s) bei verbundener und idle-Verbindung | `request_klf_reconnect()` |
+| `recovery_clear_monitor_task`: externe Recovery-Grace abgelaufen | `request_klf_reconnect()` |
+| Laufzeitfehler (Befehle/Rain) erreichen Schwellenwert | Externe Recovery (falls aktiviert) oder interner Reconnect |
+| Systemd `SIGTERM` | `request_shutdown()` → `begin_shutdown()` → `aclose()` |
+
+### Graceful Shutdown
+
+- Systemd sendet `SIGTERM` → `request_shutdown(stop_event)` setzt `SHUTDOWN_REQUESTED`, ruft `pyvlx.begin_shutdown()` auf, setzt das Stop-Event.
+- `begin_shutdown()` inkrementiert `_recovery_generation` (macht alle ausstehenden Commands ungültig), bricht alle API-Tasks ab.
+- `aclose(clean=True)` wartet bis zu 15 s, deaktiviert den House-Status-Monitor (falls `clean`), stoppt Heartbeat, trennt pyvlx.
+- `cleanup_pyvlx_instance()` stellt sicher, dass die Instanz vor der nächsten Session oder dem Prozessende vollständig abgebaut wird.
+
+Dieses Design verhindert:
+- Parallele Verbindungsversuche (serialisiert durch `_setup_lock`)
+- Veraltete Callbacks, die frische Verbindungen abreißen (Session-Token)
+- Befehle auf einem zurückgezogenen Socket (Generation + Sendeerlaubnisse)
+- Heartbeat auf einem alten Socket beeinflusst die neue Verbindung (Generation-Check in `_checked_pulse`)
+- Ressourcen-Lecks beim Shutdown (15 s Budget, Task-Abbruch, expliziter Transport-Close)
 
 ## Weitere Dokumentation
 

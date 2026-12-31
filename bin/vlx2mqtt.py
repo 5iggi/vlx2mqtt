@@ -20,6 +20,10 @@ from datetime import datetime, timezone
 from logging.handlers import WatchedFileHandler
 from typing import Any, Optional
 
+# LoxBerry Basisverzeichnis aus Environmentvariable beziehen, mit
+# dokumentiertem Fallback (Pattern: ${LBPBIN:-REPLACELBHOMEDIR/bin/plugins}).
+_LBHOMEDIR = os.environ.get("LBHOMEDIR", "REPLACELBHOMEDIR")
+
 import paho.mqtt.client as mqtt
 from pyvlx import OpeningDevice, PyVLX
 from klf_connection import ManagedPyVLX
@@ -119,7 +123,7 @@ DEFAULT_CFG = {
     "moving_timeout": 60.0,
     "backoff_max": 30.0,
     "verbose": False,
-    "logfile": "/opt/loxberry/log/plugins/vlx2mqtt/vlx2mqtt.log",
+    "logfile": f"{_LBHOMEDIR}/log/plugins/vlx2mqtt/vlx2mqtt.log",
     "log_max_bytes": 5 * 1024 * 1024,
     "log_backup_count": 5,
     "external_recovery_enabled": False,
@@ -315,7 +319,7 @@ def load_cfg_file(path: str) -> dict:
     return cfg
 
 
-CFG_PATH = sys.argv[1] if len(sys.argv) > 1 else "/opt/loxberry/config/plugins/vlx2mqtt/vlx2mqtt.cfg"
+CFG_PATH = sys.argv[1] if len(sys.argv) > 1 else f"{_LBHOMEDIR}/config/plugins/vlx2mqtt/vlx2mqtt.cfg"
 CFG = load_cfg_file(CFG_PATH)
 LOGFILE = CFG["logfile"]
 

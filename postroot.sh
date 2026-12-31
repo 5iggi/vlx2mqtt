@@ -15,10 +15,10 @@ case "$PDIR" in
     ;;
 esac
 
-PBIN=${LBPBIN:-/opt/loxberry/bin/plugins}/$PDIR
-PCONFIG=${LBPCONFIG:-/opt/loxberry/config/plugins}/$PDIR
-PDATA=${LBPDATA:-/opt/loxberry/data/plugins}/$PDIR
-PLOGS=${LBPLOG:-/opt/loxberry/log/plugins}/$PDIR
+PBIN=${LBPBIN:-REPLACELBHOMEDIR/bin/plugins}/$PDIR
+PCONFIG=${LBPCONFIG:-REPLACELBHOMEDIR/config/plugins}/$PDIR
+PDATA=${LBPDATA:-REPLACELBHOMEDIR/data/plugins}/$PDIR
+PLOGS=${LBPLOG:-REPLACELBHOMEDIR/log/plugins}/$PDIR
 
 VENV="$PDATA/venv"
 SERVICE_FILE="/etc/systemd/system/vlx2mqtt.service"

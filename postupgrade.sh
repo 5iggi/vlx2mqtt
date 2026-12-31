@@ -18,8 +18,8 @@ PVERSION=${4:-}         # Plugin version
 PTEMPPATH=${6:-}        # Full temporary path during installation (if provided)
 
 # Only use variables that are really needed here.
-LBPCONFIG_SAFE=${LBPCONFIG:-/opt/loxberry/config/plugins}
-LBPLOG_SAFE=${LBPLOG:-/opt/loxberry/log/plugins}
+LBPCONFIG_SAFE=${LBPCONFIG:-REPLACELBHOMEDIR/config/plugins}
+LBPLOG_SAFE=${LBPLOG:-REPLACELBHOMEDIR/log/plugins}
 PCONFIG="${LBPCONFIG_SAFE}/${PDIR}"
 CFGFILE="${PCONFIG}/vlx2mqtt.cfg"
 

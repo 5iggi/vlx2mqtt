@@ -1,6 +1,6 @@
 /* ========================================================================
 VLX2MQTT Webfrontend CSS
-Version: 1.0.4.c
+Version: 1.0.13
 
 Ziele:
 - Gleicher Look für LoxBerry v3 und v4 im klassischen jQuery-Mobile-Modus.
@@ -909,7 +909,7 @@ select#topic_identifier {
 }
 
 /* ========================================================================
-VLX2MQTT v1.0.4.c final button color overrides
+VLX2MQTT v1.0.13 final button color overrides
 - Speichern/Primary follows LoxBerry 4 tokens if available.
 - Stop/Danger uses hover-specific token chain so v4 no longer sticks on
   --lb-danger when hovering.

@@ -17,6 +17,64 @@
 
 # Troubleshooting
 
+## KLF200 connection issues
+
+### KLF200 unreachable
+
+- Check network connectivity: `ping <klf_host>`
+- Verify KLF200 is powered and the WiFi LED is on
+- Check that the KLF host in the config matches the actual device (`/opt/loxberry/config/plugins/vlx2mqtt/vlx2mqtt.cfg`)
+- The log shows `klf_unreachable` or `klf_connection_refused` for network-level failures
+
+### Connection drops / reconnect loops
+
+VLX2MQTT automatically reconnects in several scenarios:
+
+1. **Heartbeat failure** (2 consecutive missed pulses) — the transport is closed and a fresh connection is built.
+2. **Event monitor timeout** — if no node update arrives for `klf_reconnect_stale_seconds` (default 3600 s) while the bridge reports `klf_connected` and no device is moving, a reconnect is triggered. Log message: `event monitor: no node update received from KLF for …`
+3. **External recovery grace elapsed** — after a requested power-cycle, the old session is torn down and a new one is started.
+4. **Runtime failure threshold** — repeated command/rain failures reach `external_recovery_threshold` (weighted by `runtime_recovery_command_weight` / `runtime_recovery_rain_weight`).
+
+Check the log for:
+- `KLF heartbeat failed twice; closing unresponsive transport`
+- `KLF reconnect requested: <reason>`
+- `External recovery requested: …`
+- `KLF runtime failure counted: …`
+
+If reconnects happen very frequently, check:
+- KLF200 load (too many parallel connections?)
+- Network stability (switch, cables, WiFi)
+- `connect_timeout` / `backoff_max` settings (too aggressive?)
+
+### Authentication failures
+
+Log shows `klf_auth_failed`. This **never** triggers an external recovery — a power-cycle cannot fix wrong credentials. Correct `klf_pw` in the configuration and restart the service.
+
+### Status shows `klf_connecting` although KLF is connected
+
+The web UI reads retained MQTT topics (`status_live`, cross-checked against `status_detail` and `health`). If it sticks:
+
+1. Compare retained topics: `mosquitto_sub -v -t 'vlx2mqtt/status_live' -C 1`, likewise `status_detail` and `health` (check the `ts` freshness in health).
+2. Make sure only one daemon runs: `ps aux | grep vlx2mqtt` and `systemctl status vlx2mqtt.service` (PID and start count).
+3. Check that `root_topic` in the config has no typo: `grep root_topic /opt/loxberry/config/plugins/vlx2mqtt/vlx2mqtt.cfg`.
+4. On versions before 1.0.9, a paho callback signature mismatch could kill the MQTT loop thread (`on_publish` TypeError in the journal) so no publish reached the broker anymore: `journalctl -u vlx2mqtt.service | grep -i on_publish`. Update to at least 1.0.9 in that case.
+
+The daemon republishes all bridge status topics every minute and on every MQTT reconnect, so stale retained values heal themselves within about a minute (recovery topics refresh on change and on reconnect).
+
+### Grace period / waiting state
+
+When the recovery threshold is reached but `external_recovery_cooldown` is still active, the recovery state is `waiting` and `powercycle_required=false`:
+- Log: `External recovery threshold reached but cooldown is active: waiting …s before request`
+- MQTT: `recovery/state=waiting`, `recovery/state_code=2`, `recovery/powercycle_required=false`
+- After the cooldown expires, `powercycle_required=true` is published automatically if the KLF is still not connected.
+- If the KLF connects during the waiting period, the waiting state is cleared immediately (`External recovery waiting cleared: KLF connected before cooldown elapsed`).
+
+### Preventive recovery
+
+If `preventive_recovery_hours > 0` and `external_recovery_enabled = true`, a preventive power-cycle is requested at that interval — but only while the KLF is connected and no device is moving. The reason published is `preventive_interval` (code 10). After the grace time, the daemon reconnects even if the external automation did not actually power-cycle the gateway.
+
+---
+
 ## Check service status
 
 ```bash

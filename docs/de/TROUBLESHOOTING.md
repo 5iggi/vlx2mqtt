@@ -17,6 +17,64 @@
 
 # Troubleshooting
 
+## KLF200 Verbindungsprobleme
+
+### KLF200 nicht erreichbar
+
+- Netzwerkverbindung prüfen: `ping <klf_host>`
+- Sicherstellen, dass die KLF200 mit Strom versorgt ist und die WiFi-LED leuchtet
+- Prüfen, ob der KLF-Host in der Config mit dem tatsächlichen Gerät übereinstimmt (`/opt/loxberry/config/plugins/vlx2mqtt/vlx2mqtt.cfg`)
+- Das Log zeigt `klf_unreachable` oder `klf_connection_refused` bei netzwerkseitigen Fehlern
+
+### Verbindungsabbrüche / Reconnect-Schleifen
+
+VLX2MQTT baut die Verbindung in mehreren Szenarien automatisch neu auf:
+
+1. **Heartbeat-Fehler** (2 aufeinanderfolgende fehlgeschlagene Pulse) — der Transport wird geschlossen und eine frische Verbindung aufgebaut.
+2. **Event-Monitor-Timeout** — wenn für `klf_reconnect_stale_seconds` (Standard 3600 s) kein Node-Update eintrifft, während die Bridge `klf_connected` meldet und kein Gerät fährt, wird ein Reconnect ausgelöst. Log-Meldung: `event monitor: no node update received from KLF for …`
+3. **Externe Recovery Grace abgelaufen** — nach einem angeforderten Power-Cycle wird die alte Session abgebaut und eine neue gestartet.
+4. **Laufzeitfehler-Schwellenwert** — wiederholte Befehls-/Regen-Fehler erreichen `external_recovery_threshold` (gewichtet nach `runtime_recovery_command_weight` / `runtime_recovery_rain_weight`).
+
+Im Log nach folgenden Einträgen suchen:
+- `KLF heartbeat failed twice; closing unresponsive transport`
+- `KLF reconnect requested: <reason>`
+- `External recovery requested: …`
+- `KLF runtime failure counted: …`
+
+Bei sehr häufigen Reconnects prüfen:
+- KLF200-Auslastung (zu viele parallele Verbindungen?)
+- Netzwerkstabilität (Switch, Kabel, WiFi)
+- `connect_timeout` / `backoff_max` Einstellungen (zu aggressiv?)
+
+### Authentifizierungsfehler
+
+Log zeigt `klf_auth_failed`. Dies löst **niemals** eine externe Recovery aus — ein Power-Cycle kann falsche Zugangsdaten nicht beheben. `klf_pw` in der Konfiguration korrigieren und Dienst neu starten.
+
+### Status zeigt `klf_connecting` obwohl KLF verbunden ist
+
+Die Web-Oberfläche liest retained MQTT-Topics (`status_live`, gegencheckt gegen `status_detail` und `health`). Wenn es hängen bleibt:
+
+1. Retained Topics vergleichen: `mosquitto_sub -v -t 'vlx2mqtt/status_live' -C 1`, ebenso `status_detail` und `health` (in `health` das `ts`-Feld auf Aktualität prüfen).
+2. Sicherstellen, dass nur ein Daemon läuft: `ps aux | grep vlx2mqtt` und `systemctl status vlx2mqtt.service` (PID und Startanzahl).
+3. Prüfen, ob `root_topic` in der Config keinen Tippfehler hat: `grep root_topic /opt/loxberry/config/plugins/vlx2mqtt/vlx2mqtt.cfg`.
+4. Bei Versionen vor 1.0.9 konnte ein paho-Callback-Signatur-Mismatch den MQTT-Loop-Thread töten (`on_publish` TypeError im Journal), sodass keine Publishes mehr den Broker erreichten: `journalctl -u vlx2mqtt.service | grep -i on_publish`. Auf mindestens 1.0.9 aktualisieren.
+
+Der Daemon veröffentlicht alle Bridge-Status-Topics jede Minute und bei jedem MQTT-Reconnect neu, sodass veraltete retained Werte sich innerhalb von etwa einer Minute selbst heilen (Recovery-Topics aktualisieren sich bei Änderung und bei Reconnect).
+
+### Grace-Periode / Wartestatus
+
+Wenn der Recovery-Schwellenwert erreicht ist, aber `external_recovery_cooldown` noch aktiv ist, ist der Recovery-Status `waiting` und `powercycle_required=false`:
+- Log: `External recovery threshold reached but cooldown is active: waiting …s before request`
+- MQTT: `recovery/state=waiting`, `recovery/state_code=2`, `recovery/powercycle_required=false`
+- Nach Ablauf des Cooldowns wird `powercycle_required=true` automatisch publiziert, falls die KLF noch nicht verbunden ist.
+- Verbindet sich die KLF während der Wartezeit, wird der Wartestatus sofort gelöscht (`External recovery waiting cleared: KLF connected before cooldown elapsed`).
+
+### Präventive Recovery
+
+Wenn `preventive_recovery_hours > 0` und `external_recovery_enabled = true`, wird in diesem Intervall ein präventiver Power-Cycle angefordert — aber nur solange die KLF verbunden ist und nichts fährt. Der publizierte Grund ist `preventive_interval` (Code 10). Nach Ablauf der Grace-Zeit baut der Daemon neu auf, auch wenn die externe Automation den Gateway nicht tatsächlich power-gecycelt hat.
+
+---
+
 ## Dienststatus prüfen
 
 ```bash

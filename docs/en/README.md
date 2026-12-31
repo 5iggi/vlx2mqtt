@@ -44,7 +44,7 @@
 - automatic KLF reconnect (after recovery, repeated runtime failures, or long silence)
 - optional MQTT TLS for non-local brokers
 - Loxone Config export for Virtual UDP Inputs and Virtual Outputs
-- systemd service under LoxBerry (hardened unit, updates preserve your configuration)
+- systemd service under LoxBerry (hardened unit, updates preserve the existing configuration)
 
 ## Design decisions
 
@@ -63,7 +63,7 @@ VLX2MQTT intentionally does not interpolate movements because remaining runtimes
 - MQTT broker
 - Network access between LoxBerry and KLF200
 - Python 3 with `python3-venv` (checked by the installer)
-- Internet access to PyPI during installation/update (the installer installs `pyvlx>=0.2.19,<0.3` and `paho-mqtt>=1.6.1,<3.0` into a plugin-owned venv)
+- Internet access to PyPI during installation/update (the installer installs `pyvlx==0.2.36` and `paho-mqtt>=1.6.1,<3.0` into a plugin-owned venv)
 
 ## Installation and operation
 
@@ -79,7 +79,7 @@ Restart service:
 sudo systemctl restart vlx2mqtt.service
 ```
 
-Updates preserve your existing configuration: before an update, the config folder is backed up next to the log file (and to a `/tmp` fallback), restored afterwards, and the backups are removed again — no credential copies are kept in the log folder permanently.
+Updates preserve the existing configuration: before an update, the config folder is backed up next to the log file (and to a `/tmp` fallback), restored afterwards, and the backups are removed again — no credential copies are kept in the log folder permanently.
 
 ## Configuration
 
@@ -359,6 +359,59 @@ The systemd service starts VLX2MQTT through a small wrapper:
 The wrapper keeps service startup consistent and then starts the Python daemon. Log registration is intentionally not tied to every daemon start.
 
 The direct daemon Log Viewer URL is opened without `only=once` so the LoxBerry Log Viewer auto-scroll behavior remains available.
+
+## KLF200 Connection Management
+
+VLX2MQTT uses a robust connection management layer in `bin/klf_connection.py` to handle the KLF200 gateway connection reliably.
+
+### Architecture
+
+**SessionConnection** wraps the pyvlx TCP transport. It assigns a unique session token to each connection attempt. When a connection is lost, only the callback belonging to the *current* session can trigger a disconnect — stale callbacks from retired attempts are ignored silently. This prevents a late `connection_lost` from an old socket from tearing down a newly established connection.
+
+**ManagedPyVLX** extends pyvlx.PyVLX with several safeguards:
+
+| Mechanism | Purpose |
+|---|---|
+| `_setup_lock` (`asyncio.Lock`) | Serializes concurrent connection attempts — only one `ensure_connected()` runs at a time. |
+| `_setup_owner` | Tracks which task owns the current setup; other callers wait or raise `KLF connection changed`. |
+| `_connection_generation` | Incremented when a new connection setup begins, before the underlying `connect()` completes; stale callers are rejected. |
+| `_recovery_generation` | Incremented by `invalidate_queued_commands()` (called on external recovery and graceful shutdown); all pending send permissions are invalidated at once. |
+| `_send_permissions` (`WeakKeyDictionary`) | Grants send rights to the current task/generation pair; commands queued before a reconnect are rejected with `KLF connection changed while command was queued`. |
+| `_checked_pulse()` | Heartbeat wrapper that counts failures on the *current* socket/generation only. After 2 consecutive failures the transport is closed and a reconnect is triggered. |
+| `begin_shutdown()` | Sets `_closing = True`, increments `_recovery_generation` (invalidates all queued commands), cancels all API tasks. |
+| `aclose(clean=True)` | Graceful shutdown with 15 s budget: waits for pending API tasks (3 s), disables the KLF house status monitor (`clean`), stops heartbeat, closes the pyvlx transport. |
+
+### Connection Flow
+
+1. **`connect_pyvlx()`** in `vlx2mqtt.py` calls `ManagedPyVLX.ensure_connected()` with exponential backoff (1 s → 2 s → 4 s … up to `backoff_max`).
+2. If `external_recovery_grace_active()` is true, the connect loop waits until the grace period expires.
+3. On connect failure, the error is classified (`klf_connection_refused`, `klf_unreachable`, `klf_disconnected`, `klf_auth_failed`). Only the first three count toward `KLF_REFUSED_COUNT`.
+4. When `KLF_REFUSED_COUNT >= external_recovery_threshold` and `external_recovery_enabled = true`, an external power-cycle is requested (after `external_recovery_cooldown`).
+5. On success, `KLF_REFUSED_COUNT` is reset, `clear_external_recovery()` is called, and the session supervisor (`_run_klf_session`) starts background tasks.
+
+### Reconnect Triggers
+
+| Trigger | Action |
+|---|---|
+| Transport closed / heartbeat failed twice | `request_klf_reconnect()` → session supervisor rebuilds |
+| `event_stale_monitor_task`: no node update for `klf_reconnect_stale_seconds` (default 3600 s) while connected and idle | `request_klf_reconnect()` |
+| `recovery_clear_monitor_task`: external recovery grace elapsed | `request_klf_reconnect()` |
+| Runtime failures (commands/rain) reaching threshold | External recovery requested (if enabled) or internal reconnect |
+| Systemd `SIGTERM` | `request_shutdown()` → `begin_shutdown()` → `aclose()` |
+
+### Graceful Shutdown
+
+- Systemd sends `SIGTERM` → `request_shutdown(stop_event)` sets `SHUTDOWN_REQUESTED`, calls `pyvlx.begin_shutdown()`, sets the stop event.
+- `begin_shutdown()` increments `_recovery_generation` (invalidates all pending commands), cancels all API tasks.
+- `aclose(clean=True)` waits up to 15 s, disables the house status monitor (if `clean`), stops heartbeat, disconnects pyvlx.
+- `cleanup_pyvlx_instance()` ensures the instance is fully torn down before the next session or process exit.
+
+This design prevents:
+- Parallel connection attempts (serialized by `_setup_lock`)
+- Stale callbacks tearing down fresh connections (session token)
+- Commands executing on a retired socket (generation + send permissions)
+- Heartbeat on an old socket affecting the new connection (generation check in `_checked_pulse`)
+- Resource leaks on shutdown (15 s budget, task cancellation, explicit transport close)
 
 ## Further documentation
 

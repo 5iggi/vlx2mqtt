@@ -21,7 +21,7 @@ This is the documentation start page for **VLX2MQTT**. It is intended as the sin
 
 VLX2MQTT is a LoxBerry plugin that connects to a **VELUX KLF200 / Homecontrol IO** gateway, publishes device states via MQTT and accepts MQTT control commands. It also provides a **Loxone Config export** for virtual UDP inputs and virtual outputs.
 
-## Choose your language
+## Language
 
 <p align="center">
   <a href="de/README.md">
@@ -98,12 +98,21 @@ ZIP
 | Log views and LoxBerry log list | [DE](de/README.md#logging) / [EN](en/README.md#logging) |
 | Service and diagnostics | [DE](de/TROUBLESHOOTING.md) / [EN](en/TROUBLESHOOTING.md) |
 
+## KLF200 connection management
+
+The connection lifecycle is implemented in `bin/klf_connection.py` and integrated into `bin/vlx2mqtt.py`:
+
+- `SessionConnection` associates transport callbacks with their originating session so callbacks from retired connections cannot close a newer session.
+- `ManagedPyVLX` coordinates connection setup, tracks connection generations and prevents queued operations from using a replaced connection. Its shutdown handling stops pending operations and closes the active connection.
+- The service supervises reconnect attempts after transport failures. This is distinct from the optional external power-cycle recovery, which remains a separate fallback when normal reconnection is unsuccessful.
+
+See [German connection documentation](de/README.md#klf200-verbindungsmanagement) and [English connection documentation](en/README.md#klf200-connection-management) for operational details and the corresponding troubleshooting guides.
+
 ## Repository structure
 
 ```text
 README.md
 LICENSE
-release.md.txt
 plugin.cfg
 release.cfg / prerelease.cfg
 postinstall.sh / postroot.sh / preupgrade.sh / postupgrade.sh

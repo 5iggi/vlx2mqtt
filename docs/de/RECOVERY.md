@@ -19,6 +19,19 @@
 
 VLX2MQTT kann bei wiederholten KLF-Verbindungsproblemen eine externe Recovery bzw. einen Power-Cycle anfordern.
 
+## Abgrenzung: Verbindungsmanagement vs. Externe Recovery
+
+VLX2MQTT implementiert zwei unabhängige Recovery-Mechanismen:
+
+| Mechanismus | Auslöser | Aktion | Konfigurierbar |
+|---|---|---|---|
+| **Automatischer KLF-Reconnect** (Verbindungsmanagement) | Heartbeat-Fehler (2×), Event-Monitor-Timeout (`klf_reconnect_stale_seconds`), externe Recovery Grace abgelaufen, Laufzeitfehler (wenn externe Recovery deaktiviert) | Baut die aktuelle KLF-Session via `ManagedPyVLX` ab, lädt Node-Liste neu, stellt Verbindung wieder her | `klf_reconnect_stale_seconds`, `connect_timeout`, `backoff_max` |
+| **Externe Power-Cycle-Recovery** | `external_recovery_enabled = true` UND gewichteter Fehlerzähler (`KLF_REFUSED_COUNT`) erreicht `external_recovery_threshold` | Publiziert `recovery/powercycle_required=true` für externe Automation (z. B. Loxone-Smartplug); nach Grace-Periode wird Session abgebaut und neu verbunden | `external_recovery_enabled`, `external_recovery_threshold`, `external_recovery_cooldown`, `external_recovery_grace`, `runtime_recovery_command_weight`, `runtime_recovery_rain_weight` |
+
+**Wichtig:** Der automatische KLF-Reconnect (Verbindungsmanagement) ist **immer aktiv** und kann nicht deaktiviert werden. Er ist ein interner Mechanismus zur Wiederherstellung einer gesunden Session. Die externe Power-Cycle-Recovery ist **optional** (standardmässig deaktiviert) und erfordert externe Hardware-Automation, die auf das veröffentlichte MQTT-Topic reagiert.
+
+Beide Mechanismen können zu einem Abbau und Neuaufbau der KLF-Session führen, werden aber unabhängig voneinander ausgelöst und haben separate Konfigurationsparameter.
+
 ## Recovery-Topics
 
 ```text

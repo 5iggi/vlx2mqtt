@@ -10,7 +10,7 @@ if (!$python || !@ARGV) {
     die "Usage: vlx2mqtt_daemon.pl <python> <vlx2mqtt.py> [config]\n";
 }
 
-my $logdir = '/opt/loxberry/log/plugins/vlx2mqtt';
+my $logdir = ($ENV{LBHOMEDIR} // 'REPLACELBHOMEDIR') . "/log/plugins/vlx2mqtt";
 die "Refusing to follow symlinked log directory: $logdir\n" if -l $logdir;
 make_path($logdir) if !-d $logdir;
 
